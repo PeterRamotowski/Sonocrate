@@ -1,0 +1,32 @@
+# Optional GPU image for heavy perceptual/semantic models (audiobox-aesthetics, CLAP, Demucs)
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    SONOCRATE_LIBRARY_DIR=/music \
+    SONOCRATE_DATA_DIR=/data
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    libsndfile1 \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN pip install --upgrade pip && pip install ".[gpu]"
+
+RUN mkdir -p /music /data /data/models && chmod -R 777 /data
+
+# Writable cache dirs for non-root UID:GID runs (librosa/numba JIT cache)
+ENV NUMBA_CACHE_DIR=/tmp/numba_cache \
+    XDG_CACHE_HOME=/tmp/.cache \
+    HOME=/tmp
+
+EXPOSE 8080
+
+ENTRYPOINT ["sonocrate"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8080"]
