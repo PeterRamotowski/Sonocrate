@@ -494,3 +494,12 @@ pre {
     }
   }
 }
+th small.rank {
+  display: none;
+  color: var(--green);
+}
+@container (max-width:31rem) {
+  th small.rank {
+    display: block;
+  }
+}

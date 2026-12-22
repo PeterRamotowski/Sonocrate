@@ -188,6 +188,19 @@ function corrections(t) {
     }
   };
 }
+let opener;
+function focusPlayer() {
+  opener = document.activeElement;
+  const heading = el("inspector").querySelector("h2");
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  el("inspector").scrollTop = 0;
+  el("inspector").scrollIntoView({ block: "nearest" });
+}
+function closePlayer() {
+  clearPlayer();
+  opener?.focus();
+}
 function clearPlayer() {
   stopPlayback();
   el("inspector").hidden = true;
@@ -248,8 +261,8 @@ async function inspect(t, scroll = false) {
   button(controls, "Correct tags", () => corrections(t));
   if (t.family_id)
     button(controls, "View family", () => navigate("families", t.family_id));
-  button(controls, "Close player", clearPlayer);
-  if (scroll && innerWidth <= 850) box.scrollIntoView({ block: "start" });
+  button(controls, "Close player", closePlayer);
+  if (scroll) focusPlayer();
   const options = await api("/api/compare/" + t.id);
   if (active === t) listen(player, t, options, report);
 }
@@ -321,6 +334,8 @@ function table(items) {
           : (t.gem_score ?? "—"),
       "compact",
     );
+    if (["gems", "quality", "originality"].includes(sort))
+      node(name, "small", score + " · " + row.lastChild.textContent, "rank");
     const last = node(row, "td");
     if (t.available) {
       const s = select(
@@ -396,7 +411,7 @@ function editor(album, initial = [], smart = false) {
     "Track order",
   );
   const tracks = [...initial];
-  const rules = savedAlbum?.filters || filters();
+  const rules = { ...(savedAlbum?.filters || filters()) };
   const members = node(form, "div");
   function render() {
     members.replaceChildren();
@@ -404,12 +419,34 @@ function editor(album, initial = [], smart = false) {
       node(
         members,
         "p",
-        "Updates on preview. " +
-          (Object.entries(rules)
-            .filter(([, v]) => v)
-            .map(([k, v]) => k + " = " + v)
-            .join(" · ") || "All selected winners"),
+        "Updates on preview. Leave every filter blank for all selected winners.",
       );
+      for (const [k, v] of Object.entries({
+        q: "Title, artist or path",
+        genre: "Genre",
+        instrument: "Instrument",
+        mood: "Mood",
+        language: "Language code",
+        voice: "Voice",
+      })) {
+        const field = node(members, "label", v);
+        const input =
+          k === "voice"
+            ? select(
+                field,
+                {
+                  "": "All voices",
+                  instrumental: "Instrumental",
+                  vocal: "Vocal",
+                  backing_chops: "Backing vocals",
+                },
+                rules[k],
+                v,
+              )
+            : node(field, "input");
+        input.value = rules[k] || "";
+        input.oninput = () => (rules[k] = input.value);
+      }
       return;
     }
     node(
@@ -421,7 +458,7 @@ function editor(album, initial = [], smart = false) {
       node(
         members,
         "p",
-        "Unavailable or excluded members will be removed on save. " +
+        "Saving drops unavailable recordings. Keep or remove excluded tracks before publishing. " +
           savedAlbum.issues.join(", "),
         "mark",
       );
@@ -431,6 +468,12 @@ function editor(album, initial = [], smart = false) {
           if (!tracks.some((x) => x.id === t.id)) tracks.push(t);
         render();
       });
+    function restoreFocus(index, position) {
+      const row = members.querySelectorAll(".track")[index];
+      const target = row?.querySelectorAll("button")[position];
+      if (target && !target.disabled) target.focus();
+      else (row?.querySelector("button:enabled") || title).focus();
+    }
     tracks.forEach((t, i) => {
       const row = node(members, "div", "", "track");
       node(row, "span", i + 1 + ". " + label(t), "grow");
@@ -438,12 +481,14 @@ function editor(album, initial = [], smart = false) {
         tracks.splice(i + delta, 0, tracks.splice(i, 1)[0]);
         order.value = "manual";
         render();
+        restoreFocus(i + delta, delta < 0 ? 0 : 1);
       };
       button(row, "Up", () => move(-1)).disabled = !i;
       button(row, "Down", () => move(1)).disabled = i === tracks.length - 1;
       button(row, "Remove", () => {
         tracks.splice(i, 1);
         render();
+        restoreFocus(Math.min(i, tracks.length - 1), 2);
       });
     });
   }
@@ -566,7 +611,9 @@ function albumList(items) {
         el("inspector").replaceChildren();
         node(el("inspector"), "h2", label(t));
         listen(el("inspector"), t, [], report);
-        button(el("inspector"), "Close player", clearPlayer);
+        focusPlayer();
+        el("inspector").querySelector("audio").play().catch(report);
+        button(el("inspector"), "Close player", closePlayer);
       });
     }
   }
@@ -637,7 +684,11 @@ async function load() {
       node(
         row,
         "div",
-        job.kind === "archive" ? "Archive · " + job.source : "Album export",
+        job.kind === "publish"
+          ? "Portable release"
+          : job.kind === "archive"
+            ? "Archive · " + job.source
+            : "Album export",
         "grow",
       );
       node(row, "strong", job.state + " · " + job.files + " files");
