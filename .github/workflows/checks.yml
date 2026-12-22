@@ -1,0 +1,19 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: ffmpeg -hide_banner -muxers | grep -w chromaprint
+      - run: uv sync --locked --extra dev --extra search
+      - run: uv run --no-sync ruff check src tests tools
+      - run: uv run --no-sync pytest -q
+      - run: uv build

@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     workers: int = 4
     device: Literal["cpu", "cuda"] = "cpu"
     offline: bool = False
+    search: Literal["exact", "hnsw"] = "exact"
     web_password: str = ""
 
     # Optional OpenAI-compatible LLM (Ollama, OpenRouter, Kilo, OpenAI, etc.)

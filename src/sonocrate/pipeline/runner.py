@@ -35,6 +35,7 @@ def run_autopilot(settings: Settings, auto_export=True, dry_run=True, *, locked=
             "preset": settings.preset,
             "workers": settings.workers,
             "device": settings.device,
+            "search": settings.search,
             "thresholds": asdict(settings.thresholds),
             "skip_dirs": settings.skip_dirs,
             "version": analysis_version(),

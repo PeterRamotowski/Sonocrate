@@ -118,6 +118,7 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
     root = settings.library_dir.resolve()
     scan_id = uuid.uuid4().hex
     seen = {}
+    probes = {}
     scanned = cached = 0
     failures = {}
     warnings = {}
@@ -153,8 +154,13 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
                 ):
                     info = json.loads(old["probe_json"])
                     cached += 1
+                elif audio in probes:
+                    info = probes[audio]
+                    cached += 1
                 else:
                     info = _ffprobe(path)
+                if stat.st_nlink > 1:
+                    probes[audio] = info
                 fmt = info.get("format") or {}
                 streams = info["streams"]
                 audio_streams = [s for s in streams if s.get("codec_type", "audio") == "audio"]

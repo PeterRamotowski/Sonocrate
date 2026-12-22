@@ -148,6 +148,35 @@ def neighbors(embs: np.ndarray):
             yield nearest, round(1 - float(row[-k:].mean()), 4)
 
 
+def indexed_neighbors(embs):
+    """Optional approximate neighbors for discovery only. Never used to pair recordings."""
+    import faiss
+
+    index = faiss.IndexHNSWFlat(embs.shape[1], 32, faiss.METRIC_INNER_PRODUCT)
+    index.hnsw.efConstruction = 100
+    index.hnsw.efSearch = 128
+    index.add(embs)
+    scores, ids = index.search(embs, min(6, len(embs)))
+    for i, (row, matches) in enumerate(zip(scores, ids, strict=True)):
+        valid = (matches >= 0) & (matches != i)
+        if not valid.any():
+            yield None, 1.0
+        else:
+            yield int(matches[valid][0]), round(1 - float(row[valid][:5].mean()), 4)
+
+
+def distinct_neighbors(tracks, embs, method):
+    # Repeated copies must not swamp the originality score of a recording.
+    first = {}
+    representatives = [first.setdefault(t["digest"], i) for i, t in enumerate(tracks)]
+    indices = list(first.values())
+    search = indexed_neighbors if method == "hnsw" else neighbors
+    results = [(indices[j] if j is not None else None, score) for j, score in search(embs[indices])]
+    by_first = dict(zip(indices, results, strict=True))
+    for i in representatives:
+        yield by_first[i]
+
+
 def relationship(track, similarity: float, thresholds: PresetThresholds):
     if track["source_is_remix"]:
         return "Remix metadata"
@@ -179,7 +208,7 @@ def run_cluster_and_rank(conn: sqlite3.Connection, settings: Settings) -> dict[s
     if tracks:
         embs = np.stack([np.frombuffer(t["embedding"], dtype=np.float32) for t in tracks])
         embs /= np.maximum(np.linalg.norm(embs, axis=1, keepdims=True), 1e-8)
-        for i, (nearest, uniq) in enumerate(neighbors(embs)):
+        for i, (nearest, uniq) in enumerate(distinct_neighbors(tracks, embs, settings.search)):
             t = tracks[i]
             tid = t["id"]
             selection = selected[tid]

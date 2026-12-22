@@ -168,6 +168,8 @@ def require_current(conn, settings, *, recovering=False):
         not run
         or run["state"] != "complete"
         or (not recovering and run["settings"]["preset"] != settings.preset)
+        or run["settings"].get("search", "exact") != settings.search
+        or run["settings"].get("device", "cpu") != settings.device
         or not compatible(run["settings"])
         or run["settings"]["skip_dirs"] != list(settings.skip_dirs)
     ):
