@@ -180,3 +180,65 @@ def test_naming_requires_explicit_provider(client, library):
     run_autopilot(library)
     album = client.get("/api/albums").json()[0]
     assert client.post(f"/api/albums/{album['id']}/suggest").status_code == 409
+
+
+def test_suggest_sends_only_musical_labels(client, library, monkeypatch):
+    from sonocrate import naming
+
+    run_autopilot(library)
+    album = client.get("/api/albums").json()[0]
+    endpoint = f"/api/albums/{album['id']}/suggest"
+    library.llm_base_url = "http://localhost:11434/v1"
+    library.llm_model = "test"
+
+    def suggest(url, **kwargs):
+        assert url == "http://localhost:11434/v1/chat/completions"
+        summary = json.loads(kwargs["json"]["messages"][1]["content"])
+        assert set(summary[0]) == {
+            "primary_genre",
+            "vocal_status",
+            "vocal_language",
+            "energy_level",
+            "vibe_tags_json",
+        }
+        return naming.httpx.Response(
+            200,
+            request=naming.httpx.Request("POST", url),
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"title": "After Hours", "description": "Instrumentals."}
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(naming.httpx, "post", suggest)
+        assert client.post(endpoint).json()["title"] == "After Hours"
+        library.offline = True
+        assert client.post(endpoint).status_code == 409
+    assert client.get("/api/albums").json()[0]["title"] == album["title"]
+
+
+def test_tagged_copies_leave_original_bytes(library):
+    import wave
+
+    from mutagen.wave import WAVE
+
+    path = library.library_dir / "A.wav"
+    with wave.open(str(path), "wb") as file:
+        file.setparams((1, 2, 16000, 0, "NONE", ""))
+        file.writeframes(bytes(32000))
+    before = path.read_bytes()
+    run_autopilot(library)
+    with writer(library) as db:
+        publish.publish(db, library, True, True)
+    exported = next((library.library_dir / "_Releases/current").glob("*/*.wav"))
+    assert str(WAVE(exported).tags["TRCK"]) == "1"
+    assert str(WAVE(exported).tags["TIT2"]) == "A"
+    assert path.read_bytes() == before
