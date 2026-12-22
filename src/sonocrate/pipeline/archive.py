@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from sonocrate.catalog import Conflict, invalidate, verify
+from sonocrate.catalog import Conflict, compatible, invalidate, verify
 from sonocrate.pipeline.paths import parent, stamp
 from sonocrate.pipeline.scan import AUDIO_EXTS, matches, sidecar_candidates, sidecars
 
@@ -87,7 +87,7 @@ def archive(conn, settings, source: str, apply: bool):
         JOIN tracks m ON m.id=s.related_id
         JOIN similarity_clusters w ON w.track_id=m.id AND w.status='winner'
         LEFT JOIN format_pairs p ON p.lossy_track_id=t.id AND p.master_track_id=m.id
-        WHERE t.rel_path=? AND t.available AND m.available AND s.status='review'""",
+        WHERE t.rel_path=? AND t.available AND m.available AND s.status='review' AND t.review_reason IS NULL AND m.review_reason IS NULL""",
         (source,),
     ).fetchone()
     if not row or (row["digest"] != row["retained_digest"] and not row["master_track_id"]):
@@ -219,13 +219,11 @@ def resume_archive(conn, settings, rows, reverse):
     untouched = preflight_undo(root, rows) if reverse else set()
     changed = 0
     if not reverse:
-        from sonocrate.models import analysis_version
-
         run = conn.execute(
             "SELECT settings FROM runs JOIN exports ON exports.run_id=runs.id WHERE exports.id=?",
             (eid,),
         ).fetchone()
-        if not run or json.loads(run[0])["version"] != analysis_version():
+        if not run or not compatible(json.loads(run[0])):
             raise Conflict("Matching rules changed. Undo the interrupted archive and run again.")
     for row in reversed(rows) if reverse else rows:
         verify(conn, settings)

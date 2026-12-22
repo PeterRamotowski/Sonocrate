@@ -145,7 +145,7 @@ def tracks():
         return [
             dict(r)
             for r in conn.execute("""
-        SELECT t.id,t.rel_path,t.current_path,t.digest,t.available,s.status,s.cluster_id,d.choice,c.release_title,
+        SELECT t.id,t.rel_path,t.current_path,t.digest,t.available,t.review_reason,s.status,s.cluster_id,d.choice,c.release_title,
             a.title album,p.master_track_id, p.acoustic_sim,
             s.related_id,s.relationship,s.similarity
         FROM tracks t LEFT JOIN decisions d ON d.track_id=t.id AND d.digest=t.digest

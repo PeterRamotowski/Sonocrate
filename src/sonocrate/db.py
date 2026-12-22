@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+SCHEMA_VERSION = 3
+
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -138,14 +140,17 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version > 2:
+    if version > SCHEMA_VERSION:
         conn.close()
         raise RuntimeError("Newer catalog version. Upgrade Sonocrate.")
-    if version < 2:
+    if version < SCHEMA_VERSION:
         try:
             if version == 0:
                 conn.executescript(SCHEMA_SQL + MIGRATION_1)
-            conn.executescript(MIGRATION_2)
+            if version < 2:
+                conn.executescript(MIGRATION_2)
+            if version < 3:
+                conn.executescript(MIGRATION_3)
         except Exception:
             conn.close()
             raise
@@ -192,5 +197,18 @@ ALTER TABLE similarity_clusters ADD COLUMN similarity REAL;
 ALTER TABLE similarity_clusters ADD COLUMN relationship TEXT;
 UPDATE runs SET state='stale' WHERE state='complete' AND rowid=(SELECT max(rowid) FROM runs);
 PRAGMA user_version=2;
+COMMIT;
+"""
+
+MIGRATION_3 = """
+BEGIN IMMEDIATE;
+ALTER TABLE tracks ADD COLUMN review_reason TEXT;
+CREATE TABLE comparisons (
+    first_id INTEGER REFERENCES tracks(id), second_id INTEGER REFERENCES tracks(id),
+    score REAL, lag INTEGER, reason TEXT NOT NULL, PRIMARY KEY(first_id,second_id)
+);
+CREATE INDEX comparison_second ON comparisons(second_id);
+UPDATE runs SET state='stale' WHERE state='complete' AND rowid=(SELECT max(rowid) FROM runs);
+PRAGMA user_version=3;
 COMMIT;
 """

@@ -65,8 +65,9 @@ function render() {
     const info=node('div',row)
     info.className='info'
     node('strong',info,t.rel_path)
-    node('small',info,t.available ? t.album || (t.status==='rejected'?'Excluded':'Awaiting review') : 'Missing')
+    node('small',info,t.available ? t.album || (t.status==='rejected'?'Excluded':'Awaiting review') : t.current_path ? 'Archived · '+t.current_path : 'Missing')
     if(!t.available) continue
+    if(t.review_reason) node('small',info,t.review_reason)
     if(t.master_track_id) node('small',info,'Encoding candidate · '+(100*t.acoustic_sim).toFixed(2)+'% waveform correlation')
     else if(t.relationship) node('small',info,t.relationship)
     player(row,t.id,'Recording')

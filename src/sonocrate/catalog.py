@@ -8,7 +8,7 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from sonocrate.config import Settings
-from sonocrate.db import connect
+from sonocrate.db import SCHEMA_VERSION, connect
 
 
 class Conflict(RuntimeError):
@@ -108,7 +108,7 @@ def reader(settings):
     uri = settings.db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
+        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             raise Conflict("Run scan to migrate this catalog")
         conn.execute("BEGIN")
         if not conn.execute("SELECT 1 FROM library").fetchone():
@@ -126,6 +126,20 @@ def latest(conn):
         }
 
 
+def compatible(saved):
+    from dataclasses import asdict
+
+    from sonocrate.config import PRESETS
+    from sonocrate.models import analysis_version
+
+    preset = PRESETS.get(saved.get("preset"))
+    return (
+        preset is not None
+        and saved.get("version") == analysis_version()
+        and saved.get("thresholds") == asdict(preset)
+    )
+
+
 def run_status(conn, settings):
     run = latest(conn)
     if run and run["state"] == "running":
@@ -138,11 +152,8 @@ def run_status(conn, settings):
                 )
         except Conflict:
             pass
-    if run and run["state"] == "complete":
-        from sonocrate.models import analysis_version
-
-        if run["settings"]["version"] != analysis_version():
-            run.update(state="stale", error="Analysis or matching versions changed. Run again.")
+    if run and run["state"] == "complete" and not compatible(run["settings"]):
+        run.update(state="stale", error="Analysis or matching versions changed. Run again.")
     return run
 
 

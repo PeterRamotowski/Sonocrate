@@ -28,9 +28,7 @@ def _ffprobe(path: Path) -> dict[str, Any]:
         "-v",
         "error",
         "-show_entries",
-        "format=duration,bit_rate:format_tags:stream=codec_name,sample_rate,channels",
-        "-select_streams",
-        "a:0",
+        "format=duration,bit_rate:format_tags:stream=codec_type,codec_name,sample_rate,channels",
         "-of",
         "json",
         str(path),
@@ -41,7 +39,7 @@ def _ffprobe(path: Path) -> dict[str, Any]:
     return json.loads(proc.stdout)
 
 
-PROBE_VERSION = "ffprobe-1"
+PROBE_VERSION = "ffprobe-all-2"
 
 
 def digest(path: Path) -> str:
@@ -76,24 +74,36 @@ def inventory(settings):
                 yield path, str(path.relative_to(root))
 
 
+def verified_digest(path, seen):
+    """Reuse a digest only for the same unchanged inode during this traversal."""
+    stat = path.stat()
+    if stat.st_nlink == 1:
+        return digest(path)
+    key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    if key not in seen:
+        seen[key] = digest(path)
+    return seen[key]
+
+
 def check_snapshot(conn, settings):
+    seen = {}
     expected = {
         r["rel_path"]: r
         for r in conn.execute("SELECT rel_path,digest,sidecar_digest FROM tracks WHERE available")
     }
     for path, rel in inventory(settings):
         row = expected.pop(rel, None)
-        if not row or not matches(path, row["digest"], row["sidecar_digest"]):
+        if not row or not matches(path, row["digest"], row["sidecar_digest"], seen):
             raise Conflict(f"Library changed at {rel}. Run again.")
     if expected:
         raise Conflict(f"Missing {next(iter(expected))}. Run again.")
 
 
-def matches(path, audio, metadata):
+def matches(path, audio, metadata, seen=None):
     return (
         path.is_file()
         and path.resolve() == path
-        and digest(path) == audio
+        and (digest(path) if seen is None else verified_digest(path, seen)) == audio
         and sidecars(path) == metadata
     )
 
@@ -107,20 +117,29 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
     verify(conn, settings)
     root = settings.library_dir.resolve()
     scan_id = uuid.uuid4().hex
+    seen = {}
     scanned = cached = 0
     failures = {}
     warnings = {}
     with conn:
         invalidate(conn)
+        for table in (
+            "albums",
+            "classifications",
+            "similarity_clusters",
+            "format_pairs",
+            "comparisons",
+        ):
+            conn.execute(f"DELETE FROM {table}")
         for path, rel in inventory(settings):
             stat = path.stat()
-            audio = digest(path)
+            audio = verified_digest(path, seen)
             metadata = sidecars(path)
             old = conn.execute("SELECT * FROM tracks WHERE rel_path=?", (rel,)).fetchone()
             if old and old["digest"] != audio:
                 conn.execute("DELETE FROM audio_features WHERE track_id=?", (old["id"],))
                 conn.execute("DELETE FROM decisions WHERE track_id=?", (old["id"],))
-            info = None
+            info = reason = None
             meta = SourceMetadata()
             duration = bit_rate = sample_rate = channels = codec = None
             try:
@@ -135,7 +154,13 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
                 else:
                     info = _ffprobe(path)
                 fmt = info.get("format") or {}
-                stream = info["streams"][0]
+                streams = info["streams"]
+                audio_streams = [s for s in streams if s.get("codec_type", "audio") == "audio"]
+                if not audio_streams:
+                    raise ValueError("No audio stream")
+                stream = audio_streams[0]
+                if len(streams) != 1:
+                    reason = "Additional streams present. Keep the entire file for review."
                 duration = float(fmt["duration"])
                 bit_rate = int(fmt["bit_rate"]) if fmt.get("bit_rate") else None
                 sample_rate = int(stream["sample_rate"])
@@ -195,6 +220,7 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
                 "sidecar_rel_path": meta.sidecar_rel_path,
                 "raw_metadata_json": json.dumps(meta.raw),
                 "probe_error": failures.get(rel),
+                "review_reason": reason,
             }
             columns = ",".join(fields)
             values = ",".join(":" + k for k in fields)
@@ -210,7 +236,7 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
         )
         archived = 0
         missing = 0
-        for row in conn.execute("SELECT current_path,digest FROM tracks WHERE NOT available"):
+        for row in conn.execute("SELECT id,current_path,digest FROM tracks WHERE NOT available"):
             path = root / row["current_path"] if row["current_path"] else None
             if (
                 path
@@ -221,6 +247,7 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
             ):
                 archived += 1
             else:
+                conn.execute("UPDATE tracks SET current_path=NULL WHERE id=?", (row["id"],))
                 missing += 1
     return {
         "scan_id": scan_id,

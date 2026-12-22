@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from sonocrate.config import Settings
-from sonocrate.pipeline import analyze, scan
+from sonocrate.pipeline import analyze, pairing, scan
 
 
 @pytest.fixture
@@ -27,6 +27,7 @@ def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
         return {"track_id": task[0], "embedding": np.array([1, 0], dtype="<f4").tobytes()}
 
     monkeypatch.setattr(scan, "_ffprobe", probe)
+    monkeypatch.setattr(pairing, "fingerprint", lambda *args: b"")
     monkeypatch.setattr(analyze, "ensure_models", lambda directory: {})
     monkeypatch.setattr(analyze, "_init_worker", lambda paths: None)
     monkeypatch.setattr(analyze, "_analyze_one", features)

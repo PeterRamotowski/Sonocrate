@@ -112,7 +112,7 @@ def select_recordings(rows, pairs, choices, preset):
             selected[tid] = Selection("rejected", tid, "Manual exclusion")
             continue
         identical = by_digest.get(row["digest"])
-        if not choice and identical:
+        if not choice and identical and not row.get("review_reason"):
             selected[tid] = Selection("review", identical, "Byte-identical copy")
             continue
         if (
@@ -159,7 +159,7 @@ def relationship(track, similarity: float, thresholds: PresetThresholds):
 
 def run_cluster_and_rank(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
     rows = conn.execute("""
-        SELECT t.id,t.digest,t.ext,t.duration_sec,t.source_is_remix,
+        SELECT t.id,t.digest,t.review_reason,t.ext,t.duration_sec,t.source_is_remix,
             f.rms_db,f.clipping_ratio,f.dynamic_range_db,f.ending_fade_score,
             f.evolution_score,f.top_genres_json,f.embedding
         FROM tracks t JOIN audio_features f ON f.track_id=t.id

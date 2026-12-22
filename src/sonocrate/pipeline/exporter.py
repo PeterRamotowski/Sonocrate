@@ -10,9 +10,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from sonocrate.catalog import Conflict, guarded, latest, pending, verify
+from sonocrate.catalog import Conflict, compatible, guarded, latest, pending, verify
 from sonocrate.config import Settings
-from sonocrate.models import analysis_version
 from sonocrate.pipeline.paths import parent, stamp
 from sonocrate.pipeline.scan import check_snapshot, matches
 
@@ -76,6 +75,10 @@ def inspect_destination(conn, root, a):
 
 
 def review(conn):
+    for row in conn.execute(
+        "SELECT rel_path, review_reason FROM tracks WHERE available AND review_reason IS NOT NULL"
+    ):
+        yield Action("review", "", row["review_reason"], row["rel_path"], status="review")
     rows = conn.execute("""
         SELECT t.rel_path,t.sidecar_rel_path,s.relationship,s.similarity,s.status,
             m.rel_path retained,p.acoustic_sim,p.master_track_id,master.rel_path encoding_master
@@ -165,7 +168,7 @@ def require_current(conn, settings, *, recovering=False):
         not run
         or run["state"] != "complete"
         or (not recovering and run["settings"]["preset"] != settings.preset)
-        or run["settings"]["version"] != analysis_version()
+        or not compatible(run["settings"])
         or run["settings"]["skip_dirs"] != list(settings.skip_dirs)
     ):
         raise Conflict("No current complete run for these settings. Run the pipeline first.")

@@ -255,24 +255,32 @@ def run_format_pairing(conn: sqlite3.Connection, settings: Settings) -> dict:
     rows = [
         Recording(*r)
         for r in conn.execute("""SELECT id,rel_path,digest,duration_sec,codec_name,channels
-        FROM tracks WHERE available AND probe_error IS NULL AND duration_sec>0
+        FROM tracks WHERE available AND probe_error IS NULL AND duration_sec>0 AND review_reason IS NULL
         ORDER BY duration_sec,id""")
     ]
-    masters = [r for r in rows if r.lossless]
-    lossy = [r for r in rows if r.codec_name in LOSSY]
-    durations = [r.duration_sec for r in masters]
+    # Compare one representative per byte identity. Exact copies are handled by selection.
+    unique = {}
+    copies = {}
+    for row in rows:
+        unique.setdefault(row.digest, row)
+        copies.setdefault(row.digest, []).append(row)
+    recordings = list(unique.values())
+    durations = [r.duration_sec for r in recordings]
     delta = settings.thresholds.wav_mp3_max_duration_diff
-    pairs = []
-    conflicts = []
+    pairs, conflicts, comparisons, ambiguous = [], [], [], []
     failures = {}
     candidates = 0
     with cache(settings) as db:
-        for track in lossy:
-            best = None
+        for i, track in enumerate(recordings):
+            matches = []
             left = None
             start = bisect_left(durations, track.duration_sec - delta)
             stop = bisect_right(durations, track.duration_sec + delta)
-            for master in masters[start:stop]:
+            for j in range(start, stop):
+                master = recordings[j]
+                cross = track.codec_name in LOSSY and master.lossless
+                if not cross and (j <= i or master.lossless != track.lossless):
+                    continue
                 try:
                     if left is None:
                         left = fingerprint(db, root, track)
@@ -287,32 +295,57 @@ def run_format_pairing(conn: sqlite3.Connection, settings: Settings) -> dict:
                         error.decode(errors="replace")[:500] if error else str(exc)
                     )
                     break
-                if evidence.reason or evidence.score < settings.thresholds.wav_mp3_sim_threshold:
+                reason = evidence.reason
+                if not reason and evidence.score < settings.thresholds.wav_mp3_sim_threshold:
+                    reason = "Waveforms disagree"
+                if reason:
                     conflicts.append(
                         {
                             "source": track.rel_path,
                             "master": master.rel_path,
                             **asdict(evidence),
-                            "reason": evidence.reason or "Waveforms disagree",
+                            "reason": reason,
                         }
                     )
-                    continue
-                if best is None or evidence.score > best[2]:
-                    best = (
+                elif cross:
+                    matches.append((master, evidence.score))
+                comparisons.append(
+                    (
                         track.id,
                         master.id,
                         evidence.score,
-                        abs(track.duration_sec - master.duration_sec),
-                        int(Path(track.rel_path).parent == Path(master.rel_path).parent),
+                        evidence.lag,
+                        reason
+                        or ("Alternate encoding" if cross else "Similar encoding · review only"),
                     )
-            if best:
-                pairs.append(best)
+                )
+            if len(matches) > 1:
+                ambiguous.extend(r.id for r in copies[track.digest])
+            elif matches:
+                master, score = matches[0]
+                for r in copies[track.digest]:
+                    pairs.append(
+                        (
+                            r.id,
+                            master.id,
+                            score,
+                            abs(r.duration_sec - master.duration_sec),
+                            int(Path(r.rel_path).parent == Path(master.rel_path).parent),
+                        )
+                    )
     with conn:
         conn.execute("DELETE FROM format_pairs")
+        conn.execute("DELETE FROM comparisons")
+        conn.executemany("INSERT INTO comparisons VALUES(?,?,?,?,?)", comparisons)
+        conn.executemany(
+            "UPDATE tracks SET review_reason='Multiple matching masters. Review before selecting.' WHERE id=?",
+            [(i,) for i in ambiguous],
+        )
         conn.executemany("INSERT INTO format_pairs VALUES(?,?,?,?,?)", pairs)
     return {
         "paired": len(pairs),
-        "orphan_lossy": len(lossy) - len(pairs),
+        "ambiguous": len(ambiguous),
+        "orphan_lossy": sum(r.codec_name in LOSSY for r in rows) - len(pairs),
         "candidates": candidates,
         "unavailable": failures,
         "conflicts": conflicts,

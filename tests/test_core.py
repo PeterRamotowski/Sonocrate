@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -104,7 +105,7 @@ def test_relative_symlink_export_and_undo(tmp_path: Path) -> None:
     conn.execute(
         "INSERT INTO runs (id,settings,state) VALUES ('fixture',?,'complete')",
         (json.dumps({"preset": settings.preset, "version": analysis_version(),
-                     "skip_dirs": settings.skip_dirs}),),
+                     "thresholds": asdict(settings.thresholds), "skip_dirs": settings.skip_dirs}),),
     )
     conn.execute(
         """
