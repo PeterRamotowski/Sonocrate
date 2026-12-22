@@ -18,7 +18,8 @@ services:
       - SONOCRATE_PRESET=${SONOCRATE_PRESET:-ai-music}
       - SONOCRATE_WORKERS=${SONOCRATE_WORKERS:-4}
       - SONOCRATE_WEB_PASSWORD=${SONOCRATE_WEB_PASSWORD:-}
-      # Reserved settings for experimental integrations
+      - SONOCRATE_OFFLINE=${SONOCRATE_OFFLINE:-false}
+      # Optional naming provider for manual suggestions
       - SONOCRATE_LLM_BASE_URL=${SONOCRATE_LLM_BASE_URL:-}
       - SONOCRATE_LLM_API_KEY=${SONOCRATE_LLM_API_KEY:-}
       - SONOCRATE_LLM_MODEL=${SONOCRATE_LLM_MODEL:-}
