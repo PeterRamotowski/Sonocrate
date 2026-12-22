@@ -28,116 +28,70 @@ import numpy as np
 import onnxruntime as ort
 
 from sonocrate.config import Settings
-from sonocrate.models import ensure_models
-
-LOSSLESS_EXTS = {".wav", ".flac", ".aiff"}
-LOSSY_EXTS = {".mp3", ".m4a", ".ogg", ".opus"}
+from sonocrate.models import ensure_models, feature_version
+from sonocrate.pipeline.cache import cache, lookup, save
+from sonocrate.pipeline.pairing import run_format_pairing
 
 MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
 MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
 PITCH_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
 
 CAMELOT_MAJOR = {
-    "C": "8B", "G": "9B", "D": "10B", "A": "11B", "E": "12B", "B": "1B",
-    "F#": "2B", "C#": "3B", "Ab": "4B", "Eb": "5B", "Bb": "6B", "F": "7B",
+    "C": "8B",
+    "G": "9B",
+    "D": "10B",
+    "A": "11B",
+    "E": "12B",
+    "B": "1B",
+    "F#": "2B",
+    "C#": "3B",
+    "Ab": "4B",
+    "Eb": "5B",
+    "Bb": "6B",
+    "F": "7B",
 }
 CAMELOT_MINOR = {
-    "A": "8A", "E": "9A", "B": "10A", "F#": "11A", "C#": "12A", "Ab": "1A",
-    "Eb": "2A", "Bb": "3A", "F": "4A", "C": "5A", "G": "6A", "D": "7A",
+    "A": "8A",
+    "E": "9A",
+    "B": "10A",
+    "F#": "11A",
+    "C#": "12A",
+    "Ab": "1A",
+    "Eb": "2A",
+    "Bb": "3A",
+    "F": "4A",
+    "C": "5A",
+    "G": "6A",
+    "D": "7A",
 }
 
 _WORKER_MODELS: dict[str, Any] = {}
 
 
-def decode_audio_ffmpeg(path: Path, sr: int = 16000, max_seconds: float | None = None) -> np.ndarray:
+def decode_audio_ffmpeg(
+    path: Path, sr: int = 16000, max_seconds: float = 300, start: float = 0
+) -> np.ndarray:
     """Decode any audio file to float32 mono numpy array via ffmpeg."""
-    cmd = ["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr)]
-    if max_seconds is not None:
-        cmd.extend(["-t", str(max_seconds)])
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-ss",
+        str(start),
+        "-i",
+        str(path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sr),
+    ]
+    cmd.extend(["-t", str(max_seconds)])
     cmd.extend(["-f", "f32le", "pipe:1"])
-    proc = subprocess.run(cmd, capture_output=True, timeout=60)
+    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.decode("utf-8", errors="replace")[:200])
     return np.frombuffer(proc.stdout, dtype=np.float32)
-
-
-def compute_fingerprint(path: Path) -> np.ndarray | None:
-    """Fast 60s spectral fingerprint (32 mel bands x 40 time bins = 1280-d unit vector)."""
-    try:
-        y = decode_audio_ffmpeg(path, sr=8000, max_seconds=60.0)
-        if y.size < 8000:
-            return None
-        mel = librosa.feature.melspectrogram(y=y, sr=8000, n_fft=512, hop_length=256, n_mels=32)
-        log_mel = np.log1p(10.0 * mel)
-        n_frames = log_mel.shape[1]
-        if n_frames < 40:
-            log_mel = np.hstack([log_mel, np.zeros((32, 40 - n_frames), dtype=np.float32)])
-        splits = np.array_split(log_mel, 40, axis=1)
-        vec = np.concatenate([s.mean(axis=1) for s in splits]).astype(np.float32)
-        vec -= vec.mean()
-        norm = float(np.linalg.norm(vec))
-        return vec / norm if norm > 1e-8 else None
-    except Exception:
-        return None
-
-
-def run_format_pairing(conn: sqlite3.Connection, settings: Settings) -> dict[str, int]:
-    """Acoustically verify which lossy files are exact format duplicates of lossless masters."""
-    root = settings.library_dir.resolve()
-    thresh = settings.thresholds
-    rows = conn.execute(
-        "SELECT id, rel_path, folder, ext, duration_sec FROM tracks WHERE duration_sec IS NOT NULL"
-    ).fetchall()
-    lossless = [r for r in rows if r["ext"].lower() in LOSSLESS_EXTS]
-    lossy = [r for r in rows if r["ext"].lower() in LOSSY_EXTS]
-
-    if not lossless or not lossy:
-        return {"paired": 0, "orphan_lossy": len(lossy)}
-
-    all_needed = lossless + lossy
-    fps: dict[int, np.ndarray] = {}
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=settings.workers,
-        mp_context=multiprocessing.get_context("spawn"),
-    ) as pool:
-        fmap = {pool.submit(compute_fingerprint, root / r["rel_path"]): r["id"] for r in all_needed}
-        for fut in concurrent.futures.as_completed(fmap):
-            fp = fut.result()
-            if fp is not None:
-                fps[fmap[fut]] = fp
-
-    pairs: list[tuple[int, int, float, float, int]] = []
-    for lrow in lossy:
-        lfp = fps.get(lrow["id"])
-        if lfp is None:
-            continue
-        best_sim = -1.0
-        best_match: tuple[int, str, float] | None = None
-        for mrow in lossless:
-            ddiff = abs(mrow["duration_sec"] - lrow["duration_sec"])
-            if ddiff > thresh.wav_mp3_max_duration_diff:
-                continue
-            mfp = fps.get(mrow["id"])
-            if mfp is None:
-                continue
-            sim = float(np.dot(lfp, mfp))
-            if sim > best_sim:
-                best_sim = sim
-                best_match = (mrow["id"], mrow["folder"], ddiff)
-        if best_match is not None and best_sim >= thresh.wav_mp3_sim_threshold:
-            mid, mfolder, ddiff = best_match
-            pairs.append((lrow["id"], mid, round(best_sim, 4), round(ddiff, 3), int(mfolder == lrow["folder"])))
-
-    with conn:
-        conn.execute("DELETE FROM format_pairs")
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO format_pairs (lossy_track_id, master_track_id, acoustic_sim, duration_diff, same_folder)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            pairs,
-        )
-    return {"paired": len(pairs), "orphan_lossy": len(lossy) - len(pairs)}
 
 
 def _init_worker(model_paths: dict[str, tuple[str, str]]) -> None:
@@ -150,9 +104,22 @@ def _init_worker(model_paths: dict[str, tuple[str, str]]) -> None:
     for key in ("effnet", "voice", "mood", "instrument"):
         onnx_p, json_p = model_paths[key]
         sess = ort.InferenceSession(onnx_p, sess_options=opts, providers=["CPUExecutionProvider"])
+        labels = json.loads(Path(json_p).read_text())["classes"]
+        count = {"effnet": 400, "voice": 2, "mood": 56, "instrument": 40}[key]
+        inputs = [("melspectrogram", [128, 96])] if key == "effnet" else [("embeddings", [1280])]
+        outputs = [("activations", [count])]
+        if key == "effnet":
+            outputs.append(("embeddings", [1280]))
+        for actual, expected in ((sess.get_inputs(), inputs), (sess.get_outputs(), outputs)):
+            if (
+                [(x.name, x.shape[1:]) for x in actual] != expected
+                or len(labels) != count
+                or any(x.type != "tensor(float)" for x in actual)
+            ):
+                raise ValueError(f"Unexpected {key} model contract")
         _WORKER_MODELS[key] = sess
         _WORKER_MODELS[f"{key}_input"] = sess.get_inputs()[0].name
-        _WORKER_MODELS[f"{key}_labels"] = json.loads(Path(json_p).read_text(encoding="utf-8"))["classes"]
+        _WORKER_MODELS[f"{key}_labels"] = labels
 
 
 def estimate_key(y: np.ndarray, sr: int) -> tuple[str, str]:
@@ -207,13 +174,19 @@ def compute_evolution_score(y: np.ndarray, sr: int = 16000) -> float:
 
 def compute_effnet_patches(y: np.ndarray, sr: int = 16000) -> np.ndarray:
     """Compute Essentia-compatible 96-band log-mel patches of shape (N, 128, 96)."""
-    mel = librosa.feature.melspectrogram(
-        y=y, sr=sr, n_fft=512, hop_length=256, n_mels=96,
-        fmin=0.0, fmax=8000.0, power=2.0, htk=False, norm="slaney",
+    import essentia.standard as es
+
+    if sr != 16000:
+        raise ValueError("EffNet requires 16 kHz audio")
+    frontend = es.TensorflowInputMusiCNN()
+    log_mel = np.stack(
+        [
+            frontend(frame)
+            for frame in es.FrameGenerator(y, frameSize=512, hopSize=256, startFromZero=False)
+        ]
     )
-    log_mel = np.log10(1.0 + 10000.0 * mel).T.astype(np.float32)
     n_frames = log_mel.shape[0]
-    patch_len, hop = 128, 64
+    patch_len, hop = 128, 62
     if n_frames < patch_len:
         pad = np.zeros((patch_len - n_frames, 96), dtype=np.float32)
         return np.vstack([log_mel, pad])[np.newaxis, :, :]
@@ -224,10 +197,18 @@ def compute_effnet_patches(y: np.ndarray, sr: int = 16000) -> np.ndarray:
     return np.stack([log_mel[s : s + patch_len, :] for s in starts], axis=0)
 
 
-def _analyze_one(task: tuple[int, str]) -> dict[str, Any]:
-    track_id, abs_path = task
+def _analyze_one(task: tuple[int, str, float]) -> dict[str, Any]:
+    track_id, abs_path, duration = task
     try:
-        y = decode_audio_ffmpeg(Path(abs_path), sr=16000)
+        if duration > 300:
+            y = np.concatenate(
+                [
+                    decode_audio_ffmpeg(Path(abs_path), 16000, 100, t)
+                    for t in (0, (duration - 100) / 2, duration - 100)
+                ]
+            )
+        else:
+            y = decode_audio_ffmpeg(Path(abs_path), sr=16000)
         if y.size < 16000:
             return {"track_id": track_id, "error": "Audio shorter than 1s"}
 
@@ -265,7 +246,10 @@ def _analyze_one(task: tuple[int, str]) -> dict[str, Any]:
 
         mean_genres = genre_acts.mean(axis=0)
         g_labels = _WORKER_MODELS["effnet_labels"]
-        top_genres = [[g_labels[i], round(float(mean_genres[i]), 4)] for i in np.argsort(mean_genres)[::-1][:8]]
+        top_genres = [
+            [g_labels[i], round(float(mean_genres[i]), 4)]
+            for i in np.argsort(mean_genres)[::-1][:8]
+        ]
 
         v_acts = _WORKER_MODELS["voice"].run(None, {_WORKER_MODELS["voice_input"]: embs})[0]
         v_idx = _WORKER_MODELS["voice_labels"].index("voice")
@@ -276,12 +260,18 @@ def _analyze_one(task: tuple[int, str]) -> dict[str, Any]:
         m_acts = _WORKER_MODELS["mood"].run(None, {_WORKER_MODELS["mood_input"]: embs})[0]
         mean_moods = m_acts.mean(axis=0)
         m_labels = _WORKER_MODELS["mood_labels"]
-        top_moods = [[m_labels[i], round(float(mean_moods[i]), 4)] for i in np.argsort(mean_moods)[::-1][:6]]
+        top_moods = [
+            [m_labels[i], round(float(mean_moods[i]), 4)] for i in np.argsort(mean_moods)[::-1][:6]
+        ]
 
-        i_acts = _WORKER_MODELS["instrument"].run(None, {_WORKER_MODELS["instrument_input"]: embs})[0]
+        i_acts = _WORKER_MODELS["instrument"].run(None, {_WORKER_MODELS["instrument_input"]: embs})[
+            0
+        ]
         mean_inst = i_acts.mean(axis=0)
         i_labels = _WORKER_MODELS["instrument_labels"]
-        top_instruments = [[i_labels[i], round(float(mean_inst[i]), 4)] for i in np.argsort(mean_inst)[::-1][:8]]
+        top_instruments = [
+            [i_labels[i], round(float(mean_inst[i]), 4)] for i in np.argsort(mean_inst)[::-1][:8]
+        ]
 
         return {
             "track_id": track_id,
@@ -303,86 +293,93 @@ def _analyze_one(task: tuple[int, str]) -> dict[str, Any]:
             "embedding": mean_emb.tobytes(),
             "error": None,
         }
-    except Exception as exc:
-        return {"track_id": track_id, "error": str(exc)[:300]}
+    except Exception as exc:  # noqa: BLE001 - isolate third-party model failures per track
+        return {"track_id": track_id, "error": f"{type(exc).__name__}: {exc}"[:300]}
 
 
-def run_analyze(conn: sqlite3.Connection, settings: Settings, limit: int | None = None) -> dict[str, Any]:
-    """Pair lossy/lossless copies, download ONNX models if needed, and analyze unique masters."""
+def run_analyze(
+    conn: sqlite3.Connection, settings: Settings, limit: int | None = None
+) -> dict[str, Any]:
+    """Compare encodings and analyze each distinct audio input, including review candidates."""
     pair_stats = run_format_pairing(conn, settings)
-    model_paths = ensure_models(settings.models_dir)
-    str_paths = {k: (str(v[0]), str(v[1])) for k, v in model_paths.items()}
-
-    pending = conn.execute(
-        """
-        SELECT id, rel_path FROM tracks
-        WHERE id NOT IN (SELECT track_id FROM audio_features WHERE error IS NULL)
-          AND id NOT IN (SELECT lossy_track_id FROM format_pairs)
-        ORDER BY id
-        """
-    ).fetchall()
-    if limit is not None:
-        pending = pending[:limit]
-
-    root = settings.library_dir.resolve()
-    tasks = [(r["id"], str(root / r["rel_path"])) for r in pending]
+    version = feature_version()
+    conn.execute("DELETE FROM audio_features WHERE version IS NOT ?", (version,))
+    pending = conn.execute("""SELECT id,rel_path,digest,duration_sec FROM tracks
+        WHERE available AND probe_error IS NULL AND id NOT IN
+        (SELECT track_id FROM audio_features WHERE error IS NULL) ORDER BY id""").fetchall()
+    tasks = []
+    failures = {}
     analyzed = 0
-    errors = 0
+    now = dt.datetime.now(dt.UTC).isoformat()
 
-    if tasks:
-        now = dt.datetime.now(dt.timezone.utc).isoformat()
-        workers = max(1, min(settings.workers, len(tasks)))
-        if workers == 1:
-            _init_worker(str_paths)
-            results_iter = (_analyze_one(t) for t in tasks)
-            pool_ctx = None
-        else:
-            pool_ctx = concurrent.futures.ProcessPoolExecutor(
-                max_workers=workers,
-                mp_context=multiprocessing.get_context("spawn"),
-                initializer=_init_worker,
-                initargs=(str_paths,),
-            )
-            results_iter = pool_ctx.map(_analyze_one, tasks)
+    def store(track_id, values):
+        values = dict(values, track_id=track_id, version=version, analyzed_at=now)
+        columns = ",".join(values)
+        params = ",".join(":" + k for k in values)
+        conn.execute(f"INSERT OR REPLACE INTO audio_features ({columns}) VALUES ({params})", values)
 
-        try:
-            for res in results_iter:
-                if res.get("error"):
-                    errors += 1
-                    conn.execute(
-                        "INSERT OR REPLACE INTO audio_features (track_id, analyzed_at, error) VALUES (?, ?, ?)",
-                        (res["track_id"], now, res["error"]),
+    with cache(settings) as db:
+        groups = {}
+        for r in pending[:limit]:
+            groups.setdefault(version + r["digest"], []).append(r)
+        keys = {}
+        for key, group in groups.items():
+            raw = lookup(db, key)
+            if raw:
+                values = json.loads(raw)
+                values["embedding"] = bytes.fromhex(values["embedding"])
+                for r in group:
+                    store(r["id"], values)
+            else:
+                r = group[0]
+                keys[r["id"]] = key
+                tasks.append(
+                    (
+                        r["id"],
+                        str(settings.library_dir.resolve() / r["rel_path"]),
+                        r["duration_sec"],
                     )
-                else:
-                    analyzed += 1
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO audio_features (
-                            track_id, bpm, key_name, camelot, rms_db, peak_db,
-                            clipping_ratio, dynamic_range_db, ending_fade_score,
-                            brightness_hz, evolution_score, voice_prob_mean, voice_prob_p90,
-                            top_genres_json, top_moods_json, top_instruments_json,
-                            embedding, analyzed_at, error
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                        """,
-                        (
-                            res["track_id"], res["bpm"], res["key_name"], res["camelot"],
-                            res["rms_db"], res["peak_db"], res["clipping_ratio"],
-                            res["dynamic_range_db"], res["ending_fade_score"],
-                            res["brightness_hz"], res["evolution_score"],
-                            res["voice_prob_mean"], res["voice_prob_p90"],
-                            res["top_genres_json"], res["top_moods_json"],
-                            res["top_instruments_json"], res["embedding"], now,
-                        ),
-                    )
-        finally:
-            if pool_ctx is not None:
-                pool_ctx.shutdown(wait=True)
-        conn.commit()
+                )
+        if tasks:
+            model_paths = ensure_models(settings.models_dir)
+            str_paths = {k: (str(v[0]), str(v[1])) for k, v in model_paths.items()}
+            workers = max(1, min(settings.workers, len(tasks)))
+            if workers == 1:
+                _init_worker(str_paths)
+                results_iter = (_analyze_one(t) for t in tasks)
+                pool_ctx = None
+            else:
+                pool_ctx = concurrent.futures.ProcessPoolExecutor(
+                    max_workers=workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_init_worker,
+                    initargs=(str_paths,),
+                )
+                results_iter = pool_ctx.map(_analyze_one, tasks)
 
+            try:
+                for res in results_iter:
+                    key = keys[res.pop("track_id")]
+                    if not res.get("error"):
+                        analyzed += 1
+                        save(db, key, json.dumps(res | {"embedding": res["embedding"].hex()}))
+                    for r in groups[key]:
+                        if res.get("error"):
+                            failures[r["rel_path"]] = res["error"]
+                        store(r["id"], res)
+            finally:
+                if pool_ctx is not None:
+                    pool_ctx.shutdown(wait=True)
+    conn.commit()
+    success = conn.execute(
+        "SELECT count(*) FROM tracks t JOIN audio_features f ON t.id=f.track_id WHERE available AND probe_error IS NULL AND f.error IS NULL"
+    ).fetchone()[0]
     return {
         "pairing": pair_stats,
-        "models_ready": sorted(model_paths.keys()),
         "analyzed": analyzed,
-        "errors": errors,
+        "cached": success - analyzed,
+        "successful": success,
+        "errors": len(failures),
+        "failures": failures,
+        "skipped": max(0, len(pending) - len(pending[:limit])),
     }

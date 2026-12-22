@@ -130,14 +130,18 @@ def sequence_album(tracks: list[dict[str, Any]], embs: np.ndarray) -> list[int]:
 
     opener = max(
         range(n),
-        key=lambda i: -abs((tracks[i]["energy_level"] or 5) - 7.0)
-        + (0.5 if (tracks[i]["duration_sec"] or 0) >= 150 else 0.0),
+        key=lambda i: (
+            -abs((tracks[i]["energy_level"] or 5) - 7.0)
+            + (0.5 if (tracks[i]["duration_sec"] or 0) >= 150 else 0.0)
+        ),
     )
     rem = [i for i in range(n) if i != opener]
     closer = max(
         rem,
-        key=lambda i: -abs((tracks[i]["energy_level"] or 5) - 4.5)
-        + (2.5 if (tracks[i]["ending_fade_score"] or 0) >= 10.0 else 0.0),
+        key=lambda i: (
+            -abs((tracks[i]["energy_level"] or 5) - 4.5)
+            + (2.5 if (tracks[i]["ending_fade_score"] or 0) >= 10.0 else 0.0)
+        ),
     )
     middle = [i for i in rem if i != closer]
 
@@ -180,6 +184,16 @@ def _partition_pool(
         return [], list(range(n))
     if n <= max_tracks:
         return [list(range(n))], []
+
+    if n > 1024:
+        # Keep Ward linkage local to bounded groups. Split on the most variable axis.
+        order = np.argsort(embs[:, np.var(embs, axis=0).argmax()], kind="stable")
+        albums, singles = [], []
+        for section in np.array_split(order, 2):
+            groups, rest = _partition_pool(embs[section], min_tracks, max_tracks, target_size)
+            albums.extend(section[group].tolist() for group in groups)
+            singles.extend(section[rest].tolist())
+        return albums, singles
 
     k = max(2, round(n / target_size))
     labels = AgglomerativeClustering(n_clusters=k, linkage="ward").fit_predict(embs)
@@ -229,6 +243,7 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
         """
     ).fetchall()
 
+    conn.execute("DELETE FROM albums")
     if not rows:
         return {"albums_created": 0, "singles": 0}
 
@@ -236,13 +251,17 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
     pools: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         d = dict(r)
-        vmode = "Vocal" if (thresh.separate_vocal_instrumental and d["vocal_status"] == "vocal") else "Instrumental"
-        vlang = (d["vocal_language"] or "und") if (vmode == "Vocal" and thresh.strict_language_cohesion) else ""
+        vmode = (
+            "Vocal"
+            if (thresh.separate_vocal_instrumental and d["vocal_status"] == "vocal")
+            else "Instrumental"
+        )
+        vlang = (
+            (d["vocal_language"] or "und")
+            if (vmode == "Vocal" and thresh.strict_language_cohesion)
+            else ""
+        )
         pools[(vmode, vlang, d["primary_genre"] or "Unclassified")].append(d)
-
-    with conn:
-        conn.execute("DELETE FROM album_tracks")
-        conn.execute("DELETE FROM albums")
 
     albums_created = 0
     singles_count = 0
@@ -258,11 +277,12 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
         singles_count += len(singles)
 
         # If a pool has < min_album_tracks, still package them as a Singles vault
-        if singles:
-            groups.append(singles)
+        album_count = len(groups)
+        limit = thresh.max_album_tracks
+        groups.extend(singles[i : i + limit] for i in range(0, len(singles), limit))
 
         for g_idx, member_indices in enumerate(groups, start=1):
-            is_singles = member_indices is singles
+            is_singles = g_idx > album_count
             sub_tracks = [pool_tracks[i] for i in member_indices]
             sub_embs = embs[member_indices]
             order = sequence_album(sub_tracks, sub_embs)
@@ -302,7 +322,17 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
                     vocal_language, concept_blurb, total_duration_sec
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (slug, title, f"{top_sub} · {vmode}", fmt, genre, vmode, vlang or None, blurb, total_dur),
+                (
+                    slug,
+                    title,
+                    f"{top_sub} · {vmode}",
+                    fmt,
+                    genre,
+                    vmode,
+                    vlang or None,
+                    blurb,
+                    total_dur,
+                ),
             )
             album_id = cur.lastrowid
             for pos, tr in enumerate(ordered, start=1):
@@ -318,4 +348,4 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
             albums_created += 1
 
     conn.commit()
-    return {"albums_created": albums_created, "singles": singles_count, "llm_enabled": settings.llm_enabled}
+    return {"albums_created": albums_created, "singles": singles_count}

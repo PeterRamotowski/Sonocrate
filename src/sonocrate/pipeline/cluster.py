@@ -1,7 +1,7 @@
 """Stage 3: Acoustic similarity clustering, quality ranking, and gem/originality scoring.
 
 Combines:
-  - Average-linkage cosine clustering over 1280-d EffNet embeddings
+  - Bounded batches of direct cosine comparisons over 1280-d EffNet embeddings
   - Objective DSP quality score (lossless format, zero clipping, dynamic range,
     clean ending fade, full song length, loudness, structural evolution)
   - Catalog uniqueness (1 - mean top-5 nearest-neighbor similarity) & genre-fusion entropy
@@ -12,18 +12,17 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from sklearn.cluster import AgglomerativeClustering
 
-from sonocrate.config import Settings
+from sonocrate.config import PresetThresholds, Settings
 
 LOSSLESS_EXTS = {".wav", ".flac", ".aiff"}
 
 
-def compute_quality_score(row: dict[str, Any]) -> float:
+def compute_quality_score(row: dict[str, Any], min_duration: float = 60) -> float:
     """Objective quality score for picking the best take in a duplicate cluster."""
     score = 0.0
 
@@ -63,7 +62,7 @@ def compute_quality_score(row: dict[str, Any]) -> float:
         score += 10.0
     elif 75.0 <= dur < 120.0 or 360.0 < dur <= 480.0:
         score += 5.0
-    elif dur < 60.0:
+    elif dur < min_duration:
         score -= 10.0
     else:
         score += 2.0
@@ -91,105 +90,140 @@ def compute_fusion_entropy(top_genres_json: str | None) -> float:
     return round(ent / math.log(len(probs)), 4)
 
 
+@dataclass(frozen=True, slots=True)
+class Selection:
+    status: str
+    retained: int
+    relationship: str | None = None
+
+
+def select_recordings(rows, pairs, choices, preset):
+    """Only direct content evidence can remove a recording from an album automatically."""
+    selected = {}
+    by_digest = {}
+    # Resolve masters first, with explicit keeps ahead of other identical files.
+    for row in sorted(
+        rows, key=lambda t: (t["id"] in pairs, choices.get(t["id"]) != "winner", t["id"])
+    ):
+        tid = row["id"]
+        choice = choices.get(tid)
+        master = pairs.get(tid)
+        if choice == "rejected":
+            selected[tid] = Selection("rejected", tid, "Manual exclusion")
+            continue
+        identical = by_digest.get(row["digest"])
+        if not choice and identical:
+            selected[tid] = Selection("review", identical, "Byte-identical copy")
+            continue
+        if (
+            not choice
+            and master
+            and master in selected
+            and selected[master].status == "winner"
+            and not row["source_is_remix"]
+            and preset != "conservative"
+        ):
+            selected[tid] = Selection("review", master, "Alternate encoding")
+            continue
+        selected[tid] = Selection("winner", tid)
+        by_digest.setdefault(row["digest"], tid)
+    return selected
+
+
+def neighbors(embs: np.ndarray):
+    """Exact top five, excluding self. Limit the score matrix to about 32 MiB."""
+    count = len(embs)
+    if count == 1:
+        yield None, 1.0
+        return
+    batch = max(1, min(512, 8_388_608 // count))
+    k = min(5, count - 1)
+    for start in range(0, count, batch):
+        scores = embs[start : start + batch] @ embs.T
+        for offset, row in enumerate(scores):
+            row[start + offset] = -np.inf
+            nearest = int(row.argmax())
+            row.partition(count - k)
+            yield nearest, round(1 - float(row[-k:].mean()), 4)
+
+
+def relationship(track, similarity: float, thresholds: PresetThresholds):
+    if track["source_is_remix"]:
+        return "Remix metadata"
+    if similarity >= thresholds.duplicate_sim_threshold:
+        return "Possible alternate take or stylistic match"
+    if similarity >= thresholds.cousin_sim_threshold:
+        return "Stylistic neighbor"
+    return None
+
+
 def run_cluster_and_rank(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
-    """Cluster near-duplicate takes, pick the highest-scoring winner, and compute gem scores."""
-    rows = conn.execute(
-        """
-        SELECT t.id, t.ext, t.duration_sec,
-               f.rms_db, f.clipping_ratio, f.dynamic_range_db,
-               f.ending_fade_score, f.evolution_score, f.top_genres_json, f.embedding
-        FROM tracks t
-        JOIN audio_features f ON f.track_id = t.id
-        WHERE f.embedding IS NOT NULL AND f.error IS NULL
-          AND t.id NOT IN (SELECT lossy_track_id FROM format_pairs)
-        ORDER BY t.id
-        """
-    ).fetchall()
-
-    if not rows:
-        return {"preset": settings.preset, "clusters": 0, "winners": 0, "quarantined": 0}
-
-    tracks = [dict(r) for r in rows]
-    embs = np.stack([np.frombuffer(t["embedding"], dtype=np.float32) for t in tracks])
-    norms = np.linalg.norm(embs, axis=1, keepdims=True)
-    embs = embs / np.maximum(norms, 1e-8)
-
-    sim_mat = embs @ embs.T
-    np.fill_diagonal(sim_mat, 0.0)
-
-    if len(tracks) == 1:
-        labels = np.array([0])
-    else:
-        dist_mat = np.clip(1.0 - sim_mat, 0.0, 2.0)
-        np.fill_diagonal(dist_mat, 0.0)
-        clustering = AgglomerativeClustering(
-            n_clusters=None,
-            metric="precomputed",
-            linkage="average",
-            distance_threshold=1.0 - settings.thresholds.duplicate_sim_threshold,
+    rows = conn.execute("""
+        SELECT t.id,t.digest,t.ext,t.duration_sec,t.source_is_remix,
+            f.rms_db,f.clipping_ratio,f.dynamic_range_db,f.ending_fade_score,
+            f.evolution_score,f.top_genres_json,f.embedding
+        FROM tracks t JOIN audio_features f ON f.track_id=t.id
+        WHERE t.available AND t.probe_error IS NULL AND f.embedding IS NOT NULL AND f.error IS NULL
+        ORDER BY t.id""").fetchall()
+    tracks = [dict(row) for row in rows]
+    choices = dict(
+        conn.execute(
+            "SELECT track_id,choice FROM decisions d JOIN tracks t ON d.track_id=t.id AND d.digest=t.digest"
         )
-        labels = clustering.fit_predict(dist_mat)
-
-    # Preserve any explicit user overrides from optional Web UI
-    overrides = {
-        r["track_id"]: r["status"]
-        for r in conn.execute("SELECT track_id, status FROM similarity_clusters WHERE user_override = 1")
-    }
-
-    clusters: dict[int, list[int]] = defaultdict(list)
-    for idx, cid in enumerate(labels):
-        clusters[int(cid)].append(idx)
-
-    k_nn = min(5, max(1, len(tracks) - 1))
-    db_rows: list[tuple[Any, ...]] = []
-    winners = 0
-    quarantined = 0
-
-    for cid, indices in clusters.items():
-        scored = []
-        for idx in indices:
-            t = tracks[idx]
-            qscore = compute_quality_score(t)
-            if len(tracks) > 1:
-                top_k = np.sort(sim_mat[idx])[-k_nn:]
-                uniq = round(float(1.0 - np.mean(top_k)), 4)
-            else:
-                uniq = 1.0
-            entropy = compute_fusion_entropy(t.get("top_genres_json"))
-            evo = t.get("evolution_score") or 50.0
-            gem = round(0.45 * min(max(qscore, 0.0), 100.0) + 0.30 * (uniq * 100.0) + 0.15 * evo + 0.10 * (entropy * 100.0), 2)
-            scored.append((qscore, t["duration_sec"] or 0.0, t["id"], uniq, entropy, gem))
-
-        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        for rank, (qscore, _, tid, uniq, entropy, gem) in enumerate(scored):
-            if tid in overrides:
-                status = overrides[tid]
-                is_override = 1
-            else:
-                status = "winner" if rank == 0 else "quarantine"
-                is_override = 0
-            if status == "winner":
-                winners += 1
-            else:
-                quarantined += 1
-            db_rows.append((tid, cid, qscore, uniq, entropy, gem, status, is_override))
-
+    )
+    pairs = dict(conn.execute("SELECT lossy_track_id,master_track_id FROM format_pairs"))
+    selected = select_recordings(tracks, pairs, choices, settings.preset)
+    ids = {t["id"]: i for i, t in enumerate(tracks)}
+    records = []
+    if tracks:
+        embs = np.stack([np.frombuffer(t["embedding"], dtype=np.float32) for t in tracks])
+        embs /= np.maximum(np.linalg.norm(embs, axis=1, keepdims=True), 1e-8)
+        for i, (nearest, uniq) in enumerate(neighbors(embs)):
+            t = tracks[i]
+            tid = t["id"]
+            selection = selected[tid]
+            related = (
+                selection.retained
+                if selection.retained != tid
+                else tracks[nearest]["id"]
+                if nearest is not None
+                else None
+            )
+            sim = float(embs[i] @ embs[ids[related]]) if related else None
+            reason = selection.relationship
+            if reason is None and sim is not None:
+                reason = relationship(t, sim, settings.thresholds)
+            quality = compute_quality_score(t, settings.thresholds.min_song_duration_sec)
+            entropy = compute_fusion_entropy(t["top_genres_json"])
+            evo = t["evolution_score"] or 50.0
+            gem = round(0.45 * min(max(quality, 0), 100) + 30 * uniq + 0.15 * evo + 10 * entropy, 2)
+            records.append(
+                (
+                    tid,
+                    selection.retained,
+                    quality,
+                    uniq,
+                    entropy,
+                    gem,
+                    selection.status,
+                    int(tid in choices),
+                    related if reason else None,
+                    sim if reason else None,
+                    reason,
+                )
+            )
     with conn:
         conn.execute("DELETE FROM similarity_clusters")
         conn.executemany(
-            """
-            INSERT INTO similarity_clusters (
-                track_id, cluster_id, quality_score, uniqueness_score,
-                fusion_entropy, gem_score, status, user_override
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            db_rows,
+            """INSERT INTO similarity_clusters
+            (track_id,cluster_id,quality_score,uniqueness_score,fusion_entropy,gem_score,status,user_override,
+            related_id,similarity,relationship) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            records,
         )
-
     return {
         "preset": settings.preset,
-        "dup_threshold": settings.thresholds.duplicate_sim_threshold,
-        "clusters": len(clusters),
-        "winners": winners,
-        "quarantined": quarantined,
+        "clusters": len({s.retained for s in selected.values()}),
+        "winners": sum(s.status == "winner" for s in selected.values()),
+        "review_only": sum(s.status == "review" for s in selected.values()),
+        "excluded": sum(s.status == "rejected" for s in selected.values()),
     }

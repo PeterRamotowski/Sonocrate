@@ -1,6 +1,6 @@
 """Stage 4: Genre, instrument, vocal-status, energy, and sung-language classification.
 
-Works 100% offline using local Essentia ONNX predictions (genres, moods, instruments,
+Uses local Essentia ONNX predictions (genres, moods, instruments,
 voice/instrumental) + local `faster-whisper` (int8 CPU) for sung-language detection.
 """
 
@@ -10,6 +10,7 @@ import json
 import re
 import sqlite3
 import subprocess
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ import numpy as np
 
 from sonocrate.adapters.base import has_real_sung_lyrics
 from sonocrate.config import Settings
+from sonocrate.pipeline.cache import cache, lookup, save
 
 TECH_SUFFIX_RE = re.compile(
     r"(\s*\((?:vocal|raw|remix|instrumental|master|v\d+(?:\.\d+)?|\d+)\)|\s*[-_]\s*[0-9a-f]{6,8})+$",
@@ -50,23 +52,54 @@ def _estimate_energy(bpm: float | None, rms_db: float | None, brightness_hz: flo
     r_score = min(max(((rms_db if rms_db is not None else -18.0) + 28.0) / 20.0, 0.0), 1.0)
     s_score = min(max(((brightness_hz or 1800.0) - 700.0) / 2800.0, 0.0), 1.0)
     val = 1.0 + 9.0 * (0.45 * b_score + 0.35 * r_score + 0.20 * s_score)
-    return max(1, min(10, int(round(val))))
+    return max(1, min(10, round(val)))
 
 
 def _detect_language_whisper(audio_path: Path, model: Any) -> tuple[str | None, str | None]:
     """Run local faster-whisper on a middle 60s excerpt to detect sung language & lyric hook."""
     cmd = [
-        "ffmpeg", "-v", "error", "-ss", "15", "-i", str(audio_path),
-        "-vn", "-ac", "1", "-ar", "16000", "-t", "60", "-f", "f32le", "pipe:1",
+        "ffmpeg",
+        "-v",
+        "error",
+        "-ss",
+        "15",
+        "-i",
+        str(audio_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-t",
+        "60",
+        "-f",
+        "f32le",
+        "pipe:1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=30)
+    proc = subprocess.run(cmd, capture_output=True, timeout=30, check=True)
     y = np.frombuffer(proc.stdout, dtype=np.float32)
     if y.size < 16000 * 8:
         cmd2 = [
-            "ffmpeg", "-v", "error", "-i", str(audio_path),
-            "-vn", "-ac", "1", "-ar", "16000", "-t", "60", "-f", "f32le", "pipe:1",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(audio_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-t",
+            "60",
+            "-f",
+            "f32le",
+            "pipe:1",
         ]
-        y = np.frombuffer(subprocess.run(cmd2, capture_output=True, timeout=30).stdout, dtype=np.float32)
+        y = np.frombuffer(
+            subprocess.run(cmd2, capture_output=True, timeout=30, check=True).stdout,
+            dtype=np.float32,
+        )
     if y.size < 16000 * 2:
         return None, None
     segments, info = model.transcribe(y, beam_size=1, vad_filter=True)
@@ -82,9 +115,10 @@ def _detect_language_whisper(audio_path: Path, model: Any) -> tuple[str | None, 
 
 def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
     """Classify all surviving winner tracks (genre, subgenre, instruments, vocals, language)."""
+    conn.execute("DELETE FROM classifications")
     rows = conn.execute(
         """
-        SELECT t.id, t.rel_path, t.stem, t.source_title, t.source_lyrics, t.source_instrumental,
+        SELECT t.id,t.digest, t.rel_path, t.stem, t.source_title, t.source_lyrics, t.source_instrumental,
                f.bpm, f.rms_db, f.brightness_hz, f.voice_prob_mean, f.voice_prob_p90,
                f.top_genres_json, f.top_moods_json, f.top_instruments_json
         FROM tracks t
@@ -101,6 +135,13 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
     vocal_count = 0
     inst_count = 0
 
+    unknown = cached = 0
+    try:
+        backend = version("faster-whisper")
+    except PackageNotFoundError:
+        backend = "unavailable"
+    failures = {}
+    unavailable = None
     for r in rows:
         primary_genre, subgenre = _parse_discogs_genre(r["top_genres_json"])
         v_mean = r["voice_prob_mean"] or 0.0
@@ -120,19 +161,40 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
         vocal_lang = None
         lyric_hook = None
         if vocal_status == "vocal":
-            try:
-                if whisper_model is None:
-                    from faster_whisper import WhisperModel
-                    whisper_model = WhisperModel(
-                        "base", device="cpu", compute_type="int8",
-                        download_root=str(settings.models_dir / "whisper"),
-                    )
-                vocal_lang, lyric_hook = _detect_language_whisper(root / r["rel_path"], whisper_model)
-            except Exception:
-                vocal_lang = None
+            key = f"whisper-base-int8-v1:{backend}:" + r["digest"]
+            with cache(settings) as db:
+                raw = lookup(db, key)
+                if raw:
+                    vocal_lang, lyric_hook = json.loads(raw)
+                    cached += 1
+                elif unavailable:
+                    failures[r["rel_path"]] = unavailable
+                else:
+                    try:
+                        if whisper_model is None:
+                            from faster_whisper import WhisperModel
+
+                            whisper_model = WhisperModel(
+                                "base",
+                                device="cpu",
+                                compute_type="int8",
+                                download_root=str(settings.models_dir / "whisper"),
+                            )
+                        vocal_lang, lyric_hook = _detect_language_whisper(
+                            root / r["rel_path"], whisper_model
+                        )
+                        save(db, key, json.dumps([vocal_lang, lyric_hook]))
+                    except Exception as exc:  # noqa: BLE001 - report backend failures separately from unknown language
+                        failures[r["rel_path"]] = str(exc)
+                        if whisper_model is None:
+                            unavailable = str(exc)
+                if not vocal_lang and r["rel_path"] not in failures:
+                    unknown += 1
 
         moods = [m[0] for m in json.loads(r["top_moods_json"] or "[]")[:5]]
-        instruments = [i[0] for i in json.loads(r["top_instruments_json"] or "[]") if i[1] >= 0.12][:6]
+        instruments = [i[0] for i in json.loads(r["top_instruments_json"] or "[]") if i[1] >= 0.12][
+            :6
+        ]
         energy = _estimate_energy(r["bpm"], r["rms_db"], r["brightness_hz"])
         release_title = _clean_release_title(r["source_title"], r["stem"])
 
@@ -144,8 +206,16 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                r["id"], primary_genre, subgenre, vocal_status, vocal_lang,
-                lyric_hook, energy, json.dumps(moods), json.dumps(instruments), release_title,
+                r["id"],
+                primary_genre,
+                subgenre,
+                vocal_status,
+                vocal_lang,
+                lyric_hook,
+                energy,
+                json.dumps(moods),
+                json.dumps(instruments),
+                release_title,
             ),
         )
 
@@ -154,5 +224,9 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
         "classified": len(rows),
         "vocal": vocal_count,
         "instrumental": inst_count,
-        "llm_enabled": settings.llm_enabled,
+        "unknown_language": unknown,
+        "language_cached": cached,
+        "failures": failures,
+        "errors": len(failures),
+        "unavailable": unavailable,
     }
