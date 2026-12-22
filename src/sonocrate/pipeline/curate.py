@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 from sklearn.cluster import AgglomerativeClustering
 
+from sonocrate.collections import publish_collections
 from sonocrate.config import Settings
 
 
@@ -230,7 +231,7 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
     """Group surviving classified tracks into cohesive EPs/LPs and sequence them."""
     rows = conn.execute(
         """
-        SELECT t.id, t.duration_sec,
+        SELECT t.id, t.duration_sec,s.gem_score,
                f.bpm, f.camelot, f.ending_fade_score, f.embedding,
                c.primary_genre, c.subgenre, c.vocal_status, c.vocal_language,
                c.energy_level, c.vibe_tags_json, c.instruments_summary_json, c.release_title
@@ -244,12 +245,13 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
     ).fetchall()
 
     conn.execute("DELETE FROM albums")
-    if not rows:
-        return {"albums_created": 0, "singles": 0}
+    reserved, issues, albums_created = publish_collections(conn, rows)
 
     thresh = settings.thresholds
     pools: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
+        if r["id"] in reserved:
+            continue
         d = dict(r)
         vmode = (
             "Vocal"
@@ -263,7 +265,6 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
         )
         pools[(vmode, vlang, d["primary_genre"] or "Unclassified")].append(d)
 
-    albums_created = 0
     singles_count = 0
     used_slugs: set[str] = set()
 
@@ -335,17 +336,21 @@ def run_curate(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
                 ),
             )
             album_id = cur.lastrowid
-            for pos, tr in enumerate(ordered, start=1):
-                role = role_for_position(pos - 1, n_tr)
-                note = f"{round(tr['bpm'] or 0)} BPM · {tr['camelot'] or '-'} · E{tr['energy_level'] or 5}"
-                conn.execute(
-                    """
-                    INSERT INTO album_tracks (album_id, track_id, position, role, transition_note)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (album_id, tr["id"], pos, role, note),
-                )
+            write_tracks(conn, album_id, ordered)
             albums_created += 1
 
     conn.commit()
-    return {"albums_created": albums_created, "singles": singles_count}
+    return {"albums_created": albums_created, "singles": singles_count, "collection_issues": issues}
+
+
+def write_tracks(conn, album_id, ordered):
+    for pos, tr in enumerate(ordered, start=1):
+        role = role_for_position(pos - 1, len(ordered))
+        note = f"{round(tr['bpm'] or 0)} BPM · {tr['camelot'] or '-'} · E{tr['energy_level'] or 5}"
+        conn.execute(
+            """
+            INSERT INTO album_tracks (album_id, track_id, position, role, transition_note)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (album_id, tr["id"], pos, role, note),
+        )

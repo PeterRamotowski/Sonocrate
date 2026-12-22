@@ -1,17 +1,20 @@
 """Local catalog, audio review and preview jobs."""
 
+import json
 import logging
 from contextlib import ExitStack
 from ipaddress import ip_address
 from pathlib import Path
 from secrets import compare_digest
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel, ConfigDict, Field
 
 from sonocrate import __version__
+from sonocrate.artwork import cover, import_art
 from sonocrate.catalog import (
     Conflict,
     invalidate,
@@ -22,9 +25,12 @@ from sonocrate.catalog import (
     session,
     writer,
 )
+from sonocrate.collections import AlbumEdit, Filters, TrackRef, save_album
 from sonocrate.config import Settings
+from sonocrate.naming import suggest
 from sonocrate.pipeline.runner import run_autopilot
 from sonocrate.pipeline.scan import digest
+from sonocrate.web.library import SORTS, VIEWS, album_list, comparison_options, page
 
 
 def _settings():
@@ -110,6 +116,7 @@ def status():
             "counts": counts,
             "run": run_status(conn, s),
             "recovery_required": bool(pending(conn)),
+            "naming": s.llm_enabled and not s.offline,
         }
 
 
@@ -136,23 +143,45 @@ def trigger_autopilot(background_tasks: BackgroundTasks):
 @app.get("/api/albums")
 def albums():
     with reader(_settings()) as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM albums ORDER BY id")]
+        return album_list(conn)
 
 
 @app.get("/api/tracks")
-def tracks():
+def tracks(
+    filters: Annotated[Filters, Depends()],
+    view: str = "library",
+    sort: str = "path",
+    limit: int = Query(40, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    family: int | None = None,
+    paged: bool = False,
+):
+    if view not in VIEWS or sort not in SORTS:
+        raise HTTPException(422, "Unknown view or sort order")
+    with reader(_settings()) as conn:
+        result = page(conn, filters, view, sort, limit, offset, family)
+        return result if paged else result["items"]
+
+
+@app.get("/api/compare/{track_id}")
+def compare(track_id: int):
+    with reader(_settings()) as conn:
+        return comparison_options(conn, track_id)
+
+
+@app.get("/api/history")
+def history(offset: int = Query(0, ge=0)):
     with reader(_settings()) as conn:
         return [
             dict(r)
-            for r in conn.execute("""
-        SELECT t.id,t.rel_path,t.current_path,t.digest,t.available,t.review_reason,s.status,s.cluster_id,d.choice,c.release_title,
-            a.title album,p.master_track_id, p.acoustic_sim,
-            s.related_id,s.relationship,s.similarity
-        FROM tracks t LEFT JOIN decisions d ON d.track_id=t.id AND d.digest=t.digest
-        LEFT JOIN similarity_clusters s ON s.track_id=t.id
-        LEFT JOIN classifications c ON c.track_id=t.id LEFT JOIN format_pairs p ON p.lossy_track_id=t.id
-        LEFT JOIN album_tracks x ON x.track_id=t.id LEFT JOIN albums a ON a.id=x.album_id
-        ORDER BY s.cluster_id,t.id""")
+            for r in conn.execute(
+                """SELECT e.id,e.created,e.state,e.run_id,
+            (SELECT json_extract(action,'$.op') FROM operations WHERE export_id=e.id AND seq=0) kind,
+            (SELECT count(*) FROM operations WHERE export_id=e.id AND state IN ('verified','reversed')) files,
+            (SELECT json_extract(action,'$.src') FROM operations WHERE export_id=e.id AND seq=0) source
+            FROM exports e ORDER BY e.rowid DESC LIMIT 40 OFFSET ?""",
+                (offset,),
+            )
         ]
 
 
@@ -194,3 +223,103 @@ def stream_audio(track_id: int):
     with reader(s) as conn:
         path, _ = recording(conn, s, track_id)
         return FileResponse(path)
+
+
+class BulkChoice(BaseModel):
+    choice: Literal["winner", "rejected", "auto"]
+    tracks: list[TrackRef] = Field(min_length=1, max_length=500)
+
+
+@app.post("/api/choices")
+def choices(request: BulkChoice):
+    s = _settings()
+    with writer(s) as conn, conn:
+        for t in request.tracks:
+            _, current = recording(conn, s, t.id)
+            if current != t.digest:
+                raise Conflict("Recording changed. Refresh first.")
+            conn.execute("DELETE FROM decisions WHERE track_id=?", (t.id,))
+            if request.choice != "auto":
+                conn.execute("INSERT INTO decisions VALUES(?,?,?)", (t.id, current, request.choice))
+        invalidate(conn)
+    return {"updated": len(request.tracks)}
+
+
+class Correction(TrackRef):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, str_max_length=180)
+    genre: str = ""
+    title: str = ""
+    language: str = Field(default="", pattern=r"^([a-z]{2,3})?$")
+    voice: Literal["", "vocal", "instrumental", "backing_chops"] = ""
+    moods: list[str] = Field(default_factory=list, max_length=20)
+    instruments: list[str] = Field(default_factory=list, max_length=20)
+
+
+@app.post("/api/corrections")
+def correct(edit: Correction):
+    s = _settings()
+    values = {k: v for k, v in edit.model_dump(exclude={"id", "digest"}).items() if v}
+    with writer(s) as conn, conn:
+        if recording(conn, s, edit.id)[1] != edit.digest:
+            raise Conflict("Recording changed. Refresh first.")
+        conn.execute("DELETE FROM corrections WHERE track_id=?", (edit.id,))
+        if values:
+            conn.execute(
+                "INSERT INTO corrections VALUES(?,?,?)", (edit.id, edit.digest, json.dumps(values))
+            )
+        invalidate(conn)
+    return values
+
+
+@app.post("/api/albums")
+def edit_album(edit: AlbumEdit):
+    s = _settings()
+    with writer(s) as conn, conn:
+        cover(s.data_dir, edit.title, edit.cover)
+        return {"id": save_album(conn, edit)}
+
+
+@app.post("/api/albums/{key}/remove")
+def remove(key: str, revision: int):
+    with writer(_settings()) as conn, conn:
+        if not conn.execute(
+            "DELETE FROM collections WHERE id=? AND revision=?", (key, revision)
+        ).rowcount:
+            raise Conflict("Album changed. Refresh first.")
+        invalidate(conn)
+    return {"removed": key}
+
+
+@app.get("/api/cover")
+def artwork(title: str = Query(max_length=250), style: str = "auto"):
+    return Response(cover(_settings().data_dir, title, style), media_type="image/jpeg")
+
+
+@app.post("/api/cover")
+async def upload(request: Request):
+    payload = bytearray()
+    async for chunk in request.stream():
+        payload.extend(chunk)
+        if len(payload) > 8_000_000:
+            raise HTTPException(413, "Choose a cover under 8 MB.")
+    s = _settings()
+    with writer(s):
+        return {"cover": import_art(s.data_dir, bytes(payload))}
+
+
+@app.post("/api/albums/{album_id}/suggest")
+def suggestion(album_id: int):
+    s = _settings()
+    with reader(s) as conn:
+        summary = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT c.primary_genre,c.vocal_status,c.vocal_language,
+               c.energy_level,c.vibe_tags_json FROM classifications c JOIN album_tracks x ON x.track_id=c.track_id
+               WHERE x.album_id=? ORDER BY x.position LIMIT 24""",
+                (album_id,),
+            )
+        ]
+    if not summary:
+        raise Conflict("Run a preview before requesting a suggestion.")
+    return suggest(s, json.dumps(summary))
