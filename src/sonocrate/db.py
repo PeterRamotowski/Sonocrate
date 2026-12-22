@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -151,6 +151,8 @@ def connect(db_path: Path) -> sqlite3.Connection:
                 conn.executescript(MIGRATION_2)
             if version < 3:
                 conn.executescript(MIGRATION_3)
+            if version < 4:
+                conn.executescript(MIGRATION_4)
         except Exception:
             conn.close()
             raise
@@ -210,5 +212,28 @@ CREATE TABLE comparisons (
 CREATE INDEX comparison_second ON comparisons(second_id);
 UPDATE runs SET state='stale' WHERE state='complete' AND rowid=(SELECT max(rowid) FROM runs);
 PRAGMA user_version=3;
+COMMIT;
+"""
+
+MIGRATION_4 = """
+BEGIN IMMEDIATE;
+CREATE TABLE families (
+    track_id INTEGER PRIMARY KEY REFERENCES tracks(id), family_id INTEGER NOT NULL,
+    recommended INTEGER NOT NULL REFERENCES tracks(id), reason TEXT NOT NULL
+);
+CREATE INDEX family_members ON families(family_id);
+CREATE TABLE corrections (
+    track_id INTEGER PRIMARY KEY REFERENCES tracks(id), digest TEXT NOT NULL,
+    changes TEXT NOT NULL
+);
+CREATE TABLE collections (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, mode TEXT NOT NULL,
+    members TEXT NOT NULL, filters TEXT NOT NULL, ordering TEXT NOT NULL, cover TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+ALTER TABLE albums ADD COLUMN collection_id TEXT;
+CREATE INDEX album_membership ON album_tracks(track_id);
+UPDATE runs SET state='stale' WHERE state='complete' AND rowid=(SELECT max(rowid) FROM runs);
+PRAGMA user_version=4;
 COMMIT;
 """

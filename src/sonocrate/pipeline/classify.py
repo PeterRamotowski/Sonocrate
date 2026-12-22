@@ -123,12 +123,13 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
     conn.execute("DELETE FROM classifications")
     rows = conn.execute(
         """
-        SELECT t.id,t.digest, t.rel_path, t.stem, t.source_title, t.source_lyrics, t.source_instrumental,
+        SELECT t.id,t.digest,o.changes, t.rel_path, t.stem, t.source_title, t.source_lyrics, t.source_instrumental,
                f.bpm, f.rms_db, f.brightness_hz, f.voice_prob_mean, f.voice_prob_p90,
                f.top_genres_json, f.top_moods_json, f.top_instruments_json
         FROM tracks t
         JOIN audio_features f ON f.track_id = t.id
         JOIN similarity_clusters s ON s.track_id = t.id
+        LEFT JOIN corrections o ON o.track_id=t.id AND o.digest=t.digest
         WHERE s.status = 'winner'
         ORDER BY t.id
         """
@@ -149,23 +150,27 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
     unavailable = None
     for r in rows:
         primary_genre, subgenre = _parse_discogs_genre(r["top_genres_json"])
+        changes = json.loads(r["changes"] or "{}")
+        primary_genre = changes.get("genre", primary_genre)
         v_mean = r["voice_prob_mean"] or 0.0
         v_p90 = r["voice_prob_p90"] or 0.0
         real_lyrics = has_real_sung_lyrics(r["source_lyrics"])
 
         if real_lyrics or v_mean >= thresh.vocal_mean_threshold:
             vocal_status = "vocal"
-            vocal_count += 1
+
         elif v_p90 >= thresh.vocal_p90_threshold:
             vocal_status = "backing_chops"
-            inst_count += 1
+
         else:
             vocal_status = "instrumental"
-            inst_count += 1
 
-        vocal_lang = None
+        vocal_status = changes.get("voice", vocal_status)
+        vocal_count += int(vocal_status == "vocal")
+        inst_count += int(vocal_status != "vocal")
+        vocal_lang = changes.get("language") if vocal_status == "vocal" else None
         lyric_hook = None
-        if vocal_status == "vocal":
+        if vocal_status == "vocal" and not vocal_lang:
             key = f"whisper-{WHISPER_REVISION}-{settings.device}-v2:{backend}:" + r["digest"]
             with cache(settings) as db:
                 raw = lookup(db, key)
@@ -201,7 +206,9 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
             :6
         ]
         energy = _estimate_energy(r["bpm"], r["rms_db"], r["brightness_hz"])
-        release_title = _clean_release_title(r["source_title"], r["stem"])
+        release_title = changes.get("title") or _clean_release_title(r["source_title"], r["stem"])
+        instruments = changes.get("instruments", instruments)
+        moods = changes.get("moods", moods)
 
         conn.execute(
             """

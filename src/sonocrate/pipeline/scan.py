@@ -129,6 +129,7 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
             "similarity_clusters",
             "format_pairs",
             "comparisons",
+            "families",
         ):
             conn.execute(f"DELETE FROM {table}")
         for path, rel in inventory(settings):
@@ -138,6 +139,7 @@ def scan_locked(conn: sqlite3.Connection, settings: Settings) -> dict:
             old = conn.execute("SELECT * FROM tracks WHERE rel_path=?", (rel,)).fetchone()
             if old and old["digest"] != audio:
                 conn.execute("DELETE FROM audio_features WHERE track_id=?", (old["id"],))
+                conn.execute("DELETE FROM corrections WHERE track_id=?", (old["id"],))
                 conn.execute("DELETE FROM decisions WHERE track_id=?", (old["id"],))
             info = reason = None
             meta = SourceMetadata()

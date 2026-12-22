@@ -96,7 +96,7 @@ PINS = {
 
 
 def analysis_version():
-    return f"selection-3:{feature_version()}:{FINGERPRINT_VERSION}:{VERIFY_VERSION}"
+    return f"selection-4:{feature_version()}:{FINGERPRINT_VERSION}:{VERIFY_VERSION}"
 
 
 def feature_version():

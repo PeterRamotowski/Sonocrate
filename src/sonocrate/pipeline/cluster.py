@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 
 from sonocrate.config import PresetThresholds, Settings
+from sonocrate.pipeline.families import build_families
 
 LOSSLESS_EXTS = {".wav", ".flac", ".aiff"}
 
@@ -222,6 +223,7 @@ def run_cluster_and_rank(conn: sqlite3.Connection, settings: Settings) -> dict[s
         )
     return {
         "preset": settings.preset,
+        "families": build_families(conn),
         "clusters": len({s.retained for s in selected.values()}),
         "winners": sum(s.status == "winner" for s in selected.values()),
         "review_only": sum(s.status == "review" for s in selected.values()),
