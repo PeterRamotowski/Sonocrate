@@ -1,31 +1,90 @@
-"""End-to-end autopilot orchestrator (`sonocrate run --auto`)."""
+"""Publish a single consistent SQLite snapshot, including empty results."""
 
-from __future__ import annotations
+import json
+import time
+from contextlib import closing, nullcontext
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
-from typing import Any
-
+from sonocrate.catalog import Conflict, verify, writer
 from sonocrate.config import Settings
 from sonocrate.db import connect
+from sonocrate.models import analysis_version
 from sonocrate.pipeline.analyze import run_analyze
 from sonocrate.pipeline.classify import run_classify
 from sonocrate.pipeline.cluster import run_cluster_and_rank
 from sonocrate.pipeline.curate import run_curate
-from sonocrate.pipeline.exporter import run_export
-from sonocrate.pipeline.scan import run_scan
+from sonocrate.pipeline.exporter import export_locked
+from sonocrate.pipeline.scan import check_snapshot, scan_locked
 
 
-def run_autopilot(settings: Settings, auto_export: bool = True, dry_run: bool = False) -> dict[str, Any]:
-    """Execute the complete curation pipeline with zero required manual intervention."""
-    conn = connect(settings.db_path)
-    try:
-        summary: dict[str, Any] = {}
-        summary["scan"] = run_scan(conn, settings)
-        summary["analyze"] = run_analyze(conn, settings)
-        summary["cluster"] = run_cluster_and_rank(conn, settings)
-        summary["classify"] = run_classify(conn, settings)
-        summary["curate"] = run_curate(conn, settings)
+def update(conn, rid, state, summary, error=None):
+    with conn:
+        conn.execute(
+            "UPDATE runs SET state=?,stages=?,error=? WHERE id=?",
+            (state, json.dumps(summary), error, rid),
+        )
+
+
+def run_autopilot(settings: Settings, auto_export=True, dry_run=True, *, locked=None):
+    with nullcontext(locked) if locked is not None else writer(settings) as conn:
+        rid = uuid4().hex
+        effective = {
+            "preset": settings.preset,
+            "workers": settings.workers,
+            "thresholds": asdict(settings.thresholds),
+            "skip_dirs": settings.skip_dirs,
+            "version": analysis_version(),
+            "preview": dry_run,
+            "export": auto_export,
+        }
+        with conn:
+            conn.execute("UPDATE runs SET state='interrupted' WHERE state='running'")
+            conn.execute(
+                "INSERT INTO runs(id,settings,state) VALUES(?,?,'running')",
+                (rid, json.dumps(effective)),
+            )
+        summary = {"run_id": rid, "preset": settings.preset}
+        stage = "staging"
+        incomplete = []
+        try:
+            with (
+                TemporaryDirectory(dir=settings.data_dir) as folder,
+                closing(connect(Path(folder) / "work.db")) as work,
+            ):
+                conn.backup(work)
+                for stage, func in (
+                    ("scan", scan_locked),
+                    ("analyze", run_analyze),
+                    ("cluster", run_cluster_and_rank),
+                    ("classify", run_classify),
+                    ("curate", run_curate),
+                ):
+                    start = time.monotonic()
+                    result = func(work, settings)
+                    summary[stage] = result | {"seconds": round(time.monotonic() - start, 3)}
+                    update(conn, rid, "running", summary)
+                    if result.get("errors") or result.get("pairing", {}).get("unavailable"):
+                        incomplete.append(stage)
+                if incomplete:
+                    raise Conflict(
+                        f"Incomplete stages {', '.join(incomplete)}. See status for failures."
+                    )
+                stage = "publication"
+                verify(work, settings)
+                check_snapshot(work, settings)
+                update(work, rid, "complete", summary)
+                work.backup(conn)
+        except Exception as exc:
+            update(conn, rid, "failed", summary, f"{stage}: {exc}")
+            raise
         if auto_export:
-            summary["export"] = run_export(conn, settings, dry_run=dry_run)
+            try:
+                summary["export"] = export_locked(conn, settings, dry_run)
+            except Exception as exc:
+                update(conn, rid, "complete", summary, f"export: {exc}")
+                raise
+            update(conn, rid, "complete", summary)
         return summary
-    finally:
-        conn.close()

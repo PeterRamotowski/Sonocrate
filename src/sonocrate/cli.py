@@ -1,122 +1,154 @@
-"""Typer CLI entrypoint for Sonocrate."""
+"""Command line interface for preview, publication and journal recovery."""
 
-from __future__ import annotations
-
+from ipaddress import ip_address
 from pathlib import Path
-from typing import Optional
+from typing import Annotated
 
 import typer
 import uvicorn
 from rich import print_json
-from rich.console import Console
 
-from sonocrate import __version__
+from sonocrate.catalog import Conflict, lock, pending, reader, run_status, writer
 from sonocrate.config import PresetName, Settings
-from sonocrate.db import connect
 from sonocrate.models import ensure_models
-from sonocrate.pipeline.exporter import run_export, run_undo
+from sonocrate.pipeline.archive import archive
+from sonocrate.pipeline.exporter import export_locked, resume
 from sonocrate.pipeline.runner import run_autopilot
-from sonocrate.pipeline.scan import run_scan
+from sonocrate.pipeline.scan import scan_locked
 
-app = typer.Typer(
-    name="sonocrate",
-    help="Autopilot, local-first music classifier, deduplicator, instrument/vocal detector & album curator.",
-    no_args_is_help=True,
-)
-console = Console()
+app = typer.Typer(name="sonocrate", no_args_is_help=True)
+Library = Annotated[Path | None, typer.Argument(help="Music directory")]
+Data = Annotated[Path | None, typer.Option(help="Dedicated catalog directory")]
 
 
-def _load_settings(
-    library: Optional[Path] = None,
-    data: Optional[Path] = None,
-    preset: Optional[PresetName] = None,
-) -> Settings:
-    overrides = {}
-    if library is not None:
-        overrides["library_dir"] = library
-    if data is not None:
-        overrides["data_dir"] = data
-    if preset is not None:
-        overrides["preset"] = preset
-    return Settings(**overrides)
+def main():
+    try:
+        app()
+    except (Conflict, OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise SystemExit(1) from None
+
+
+def settings(library, data, preset=None):
+    return Settings(
+        **{
+            k: v
+            for k, v in {"library_dir": library, "data_dir": data, "preset": preset}.items()
+            if v is not None
+        }
+    )
 
 
 @app.command()
 def run(
-    library: Optional[Path] = typer.Argument(None, help="Path to music folder (default: SONOCRATE_LIBRARY_DIR)."),
-    preset: PresetName = typer.Option("ai-music", help="Scoring & dedup preset: ai-music | archive | conservative."),
-    auto: bool = typer.Option(True, "--auto/--no-export", help="Automatically export _Albums/ & _Quarantine/ with undo manifest."),
-    dry_run: bool = typer.Option(False, help="Preview export actions without touching files."),
-    data: Optional[Path] = typer.Option(None, help="Directory for SQLite DB, models & undo manifests."),
-) -> None:
-    """Run the full end-to-end autopilot curation pipeline."""
-    settings = _load_settings(library=library, data=data, preset=preset)
-    console.print(f"[bold cyan]Sonocrate v{__version__}[/] — autopilot run on [green]{settings.library_dir}[/] (preset={settings.preset})")
-    result = run_autopilot(settings, auto_export=auto, dry_run=dry_run)
+    library: Library = None,
+    data: Data = None,
+    preset: PresetName | None = None,
+    auto: bool = typer.Option(
+        False, "--auto", "--apply", help="Create album outputs after analysis."
+    ),
+    no_export: bool = typer.Option(False, "--no-export"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+):
+    """Analyze the library and preview album export by default."""
+    s = settings(library, data, preset)
+    typer.echo(f"Preset: {s.preset}")
+    result = run_autopilot(s, not no_export, dry_run or not auto)
     print_json(data=result)
+    if auto and not dry_run and result.get("export", {}).get("conflicts"):
+        raise typer.Exit(1)
 
 
 @app.command()
-def scan(
-    library: Optional[Path] = typer.Argument(None, help="Path to music folder."),
-    data: Optional[Path] = typer.Option(None, help="Directory for SQLite DB."),
-) -> None:
-    """Stage 1 only: read-only scan of audio files + Suno/Udio/ID3 metadata."""
-    settings = _load_settings(library=library, data=data)
-    conn = connect(settings.db_path)
-    try:
-        res = run_scan(conn, settings)
-    finally:
-        conn.close()
-    print_json(data=res)
+def scan(library: Library = None, data: Data = None, reconcile: bool = False):
+    """Refresh inventory. Use --reconcile to bind an unbound legacy catalog."""
+    s = settings(library, data)
+    with writer(s, reconcile=reconcile) as conn:
+        result = scan_locked(conn, s)
+        result["legacy_manual_review"] = conn.execute(
+            "SELECT COUNT(*) FROM export_manifests WHERE applied"
+        ).fetchone()[0]
+        print_json(data=result)
 
 
 @app.command()
-def models(
-    data: Optional[Path] = typer.Option(None, help="Directory for model cache."),
-    force: bool = typer.Option(False, help="Re-download ONNX models even if cached."),
-) -> None:
-    """Download and verify local Essentia ONNX models (~24 MB total)."""
-    settings = _load_settings(data=data)
-    paths = ensure_models(settings.models_dir, force=force)
-    print_json(data={k: str(v[0]) for k, v in paths.items()})
+def models(data: Data = None, force: bool = False):
+    """Download and verify the ONNX models."""
+    s = settings(None, data)
+    s.data_dir.mkdir(parents=True, exist_ok=True)
+    with lock(s.data_dir):
+        print_json(data={k: str(v[0]) for k, v in ensure_models(s.models_dir, force).items()})
 
 
 @app.command("export")
 def export_cmd(
-    library: Optional[Path] = typer.Argument(None, help="Path to music folder."),
-    dry_run: bool = typer.Option(False, help="Preview export actions without touching files."),
-    data: Optional[Path] = typer.Option(None, help="Directory for SQLite DB."),
-) -> None:
-    """Export curated albums (relative symlinks + .m3u8) with a reversible undo manifest."""
-    settings = _load_settings(library=library, data=data)
-    conn = connect(settings.db_path)
-    try:
-        res = run_export(conn, settings, dry_run=dry_run)
-    finally:
-        conn.close()
-    print_json(data=res)
+    library: Library = None,
+    data: Data = None,
+    preset: PresetName | None = None,
+    apply: bool = False,
+    dry_run: bool = typer.Option(False, "--dry-run"),
+):
+    """Preview a completed run. --apply creates links and playlists only."""
+    s = settings(library, data, preset)
+    with writer(s) as conn:
+        result = export_locked(conn, s, dry_run or not apply)
+        print_json(data=result | {"preset": s.preset})
+        if result["conflicts"] and apply:
+            raise typer.Exit(1)
 
 
 @app.command()
-def undo(
-    library: Optional[Path] = typer.Argument(None, help="Path to music folder."),
-    data: Optional[Path] = typer.Option(None, help="Directory for SQLite DB."),
-) -> None:
-    """Revert the most recent export manifest cleanly."""
-    settings = _load_settings(library=library, data=data)
-    conn = connect(settings.db_path)
-    try:
-        res = run_undo(conn, settings)
-    finally:
-        conn.close()
-    print_json(data=res)
+def status(library: Library = None, data: Data = None):
+    """Show the last run including errors and effective settings."""
+    s = settings(library, data)
+    with reader(s) as conn:
+        result = run_status(conn, s) or {}
+        job = pending(conn)
+        if job:
+            result["recovery"] = {
+                "export_id": job["id"],
+                "state": job["state"],
+                "command": "recover",
+            }
+        print_json(data=result)
+
+
+@app.command("archive")
+def archive_cmd(
+    source: str,
+    library: Library = None,
+    data: Data = None,
+    preset: PresetName | None = None,
+    apply: bool = False,
+):
+    """Preview archiving one reviewed copy by library-relative path. Use --apply to move it."""
+    s = settings(library, data, preset)
+    with writer(s) as conn:
+        result = archive(conn, s, source, apply)
+        print_json(data=result)
+        if apply and result["conflicts"]:
+            raise typer.Exit(1)
 
 
 @app.command()
-def serve(
-    host: str = typer.Option("0.0.0.0", help="Bind host."),
-    port: int = typer.Option(8080, help="Bind port."),
-) -> None:
-    """Start the optional local Web UI & REST API."""
-    uvicorn.run("sonocrate.web.app:app", host=host, port=port, reload=False)
+def undo(library: Library = None, data: Data = None):
+    """Reverse the latest journaled export or continue an interrupted undo."""
+    s = settings(library, data)
+    with writer(s, recovery=True) as conn:
+        print_json(data=resume(conn, s, True))
+
+
+@app.command()
+def recover(library: Library = None, data: Data = None):
+    """Continue an interrupted export or undo."""
+    s = settings(library, data)
+    with writer(s, recovery=True) as conn:
+        print_json(data=resume(conn, s))
+
+
+@app.command()
+def serve(host: str = "127.0.0.1", port: int = 8080):
+    """Serve the web UI locally. Non-loopback listeners require a password."""
+    if host != "localhost" and not Settings().web_password and not ip_address(host).is_loopback:
+        raise Conflict("Set SONOCRATE_WEB_PASSWORD for a non-loopback listener")
+    uvicorn.run("sonocrate.web.app:app", host=host, port=port, proxy_headers=False)

@@ -10,11 +10,14 @@ import numpy as np
 
 from sonocrate.adapters import extract_metadata
 from sonocrate.adapters.base import has_real_sung_lyrics
+from sonocrate.catalog import verify
 from sonocrate.config import Settings
 from sonocrate.db import connect
+from sonocrate.models import analysis_version
 from sonocrate.pipeline.cluster import compute_fusion_entropy, compute_quality_score
 from sonocrate.pipeline.curate import bpm_score, camelot_score, sequence_album
 from sonocrate.pipeline.exporter import run_export, run_undo
+from sonocrate.pipeline.scan import digest, sidecars
 
 
 def test_stage_direction_stripping() -> None:
@@ -97,6 +100,12 @@ def test_relative_symlink_export_and_undo(tmp_path: Path) -> None:
 
     settings = Settings(library_dir=lib, data_dir=data)
     conn = connect(settings.db_path)
+    verify(conn, settings)
+    conn.execute(
+        "INSERT INTO runs (id,settings,state) VALUES ('fixture',?,'complete')",
+        (json.dumps({"preset": settings.preset, "version": analysis_version(),
+                     "skip_dirs": settings.skip_dirs}),),
+    )
     conn.execute(
         """
         INSERT INTO tracks (rel_path, folder, filename, stem, ext, file_size, mtime, duration_sec)
@@ -111,6 +120,10 @@ def test_relative_symlink_export_and_undo(tmp_path: Path) -> None:
     )
     conn.execute(
         "INSERT INTO album_tracks (album_id, track_id, position, role) VALUES (1, 1, 1, 'Opener')"
+    )
+    conn.execute(
+        "UPDATE tracks SET available=1, digest=?, sidecar_digest=? WHERE id=1",
+        (digest(master), sidecars(master)),
     )
     conn.commit()
 

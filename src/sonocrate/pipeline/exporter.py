@@ -1,149 +1,367 @@
-"""Stage 6: Non-destructive export & instant undo (Docker-safe relative symlinks & .m3u8)."""
+"""Create-only album exports. Recording and sidecar moves remain review-only."""
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
-import shutil
 import sqlite3
+import stat
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from uuid import uuid4
 
+from sonocrate.catalog import Conflict, guarded, latest, pending, verify
 from sonocrate.config import Settings
+from sonocrate.models import analysis_version
+from sonocrate.pipeline.paths import parent, stamp
+from sonocrate.pipeline.scan import check_snapshot, matches
 
 
-def _make_relative_symlink(target: Path, link_path: Path) -> None:
-    """Create a relative symlink so it works identically inside Docker and on the host."""
-    link_path.parent.mkdir(parents=True, exist_ok=True)
-    rel_target = os.path.relpath(target, start=link_path.parent)
-    if link_path.exists() or link_path.is_symlink():
-        link_path.unlink()
-    link_path.symlink_to(rel_target)
+@dataclass
+class Action:
+    op: str
+    dst: str
+    reason: str
+    src: str = ""
+    content: str = ""
+    digest: str = ""
+    metadata: str = ""
+    status: str = "create"
+
+    def preview(self):
+        return {
+            "op": self.op,
+            "src": self.src,
+            "dst": self.dst,
+            "status": self.status,
+            "reason": self.reason,
+        }
 
 
-def run_export(conn: sqlite3.Connection, settings: Settings, dry_run: bool = False) -> dict[str, Any]:
-    """Export _Albums/ (relative symlinks + relative .m3u8), _Quarantine/, and _MP3_Archive/.
+def directory(root, dst, create=False):
+    path = Path(dst)
+    if path.parts[:1] != ("_Albums",) or len(path.parts) != 3:
+        raise Conflict(f"Unsafe album destination {dst}")
+    return parent(root, dst, create)
 
-    Writes a reversible JSON manifest to settings.manifests_dir so `sonocrate undo`
-    can restore the exact pre-export state.
-    """
-    root = settings.library_dir.resolve()
-    albums_dir = root / "_Albums"
-    mp3_archive_dir = root / "_MP3_Archive"
-    quarantine_dir = root / "_Quarantine" / "similar_takes"
-    actions: list[dict[str, str]] = []
 
-    # 1. Move verified lossy copies (MP3s with a lossless master) to _MP3_Archive/
-    paired_lossy = conn.execute(
-        """
-        SELECT t.rel_path FROM format_pairs fp
-        JOIN tracks t ON t.id = fp.lossy_track_id
-        """
-    ).fetchall()
-    for row in paired_lossy:
-        src = root / row["rel_path"]
-        dst = mp3_archive_dir / row["rel_path"]
-        if src.exists():
-            actions.append({"op": "move", "src": row["rel_path"], "dst": str(dst.relative_to(root))})
-            if not dry_run:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src), str(dst))
+def correct(fd, name, a):
+    mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+    if a.op == "symlink":
+        return stat.S_ISLNK(mode) and os.readlink(name, dir_fd=fd) == a.content
+    if not stat.S_ISREG(mode):
+        return False
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as f:
+        return f.read(len(a.content.encode()) + 1) == a.content.encode()
 
-    # 2. Move quarantined similar takes to _Quarantine/similar_takes/
-    quarantined = conn.execute(
-        """
-        SELECT t.rel_path FROM similarity_clusters s
-        JOIN tracks t ON t.id = s.track_id
-        WHERE s.status = 'quarantine'
-        """
-    ).fetchall()
-    for row in quarantined:
-        src = root / row["rel_path"]
-        dst = quarantine_dir / row["rel_path"]
-        if src.exists():
-            actions.append({"op": "move", "src": row["rel_path"], "dst": str(dst.relative_to(root))})
-            if not dry_run:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src), str(dst))
 
-    # 3. Export curated albums as relative symlinks + relative .m3u8 playlists
-    albums = conn.execute("SELECT * FROM albums ORDER BY id").fetchall()
-    for idx, album in enumerate(albums, start=1):
-        album_folder = albums_dir / f"{idx:03d}_{album['slug']}"
-        tracks = conn.execute(
-            """
-            SELECT t.rel_path, t.ext, t.duration_sec, c.release_title, t.stem, at.position
-            FROM album_tracks at
-            JOIN tracks t ON t.id = at.track_id
-            LEFT JOIN classifications c ON c.track_id = t.id
-            WHERE at.album_id = ?
-            ORDER BY at.position
-            """,
+def inspect_destination(conn, root, a):
+    try:
+        with directory(root, a.dst) as (fd, name):
+            current = stamp(fd, name)
+            if not current:
+                return
+            owned = conn.execute(
+                "SELECT 1 FROM operations WHERE dst=? AND stamp=? AND state='verified'",
+                (a.dst, current),
+            ).fetchone()
+            if owned and correct(fd, name, a):
+                a.status, a.reason = "skip", "Already exported"
+            else:
+                a.status, a.reason = "conflict", "Occupied or modified destination"
+    except FileNotFoundError:
+        return
+    except (OSError, Conflict) as exc:
+        a.status, a.reason = "conflict", str(exc)
+
+
+def review(conn):
+    rows = conn.execute("""
+        SELECT t.rel_path,t.sidecar_rel_path,s.relationship,s.similarity,s.status,
+            m.rel_path retained,p.acoustic_sim,p.master_track_id,master.rel_path encoding_master
+        FROM similarity_clusters s JOIN tracks t ON t.id=s.track_id
+        LEFT JOIN tracks m ON m.id=s.related_id
+        LEFT JOIN format_pairs p ON p.lossy_track_id=t.id
+        LEFT JOIN tracks master ON master.id=p.master_track_id
+        WHERE s.relationship IS NOT NULL OR p.master_track_id IS NOT NULL ORDER BY t.id
+    """)
+    for row in rows:
+        src = row["rel_path"]
+        if row["status"] == "rejected":
+            yield Action("exclude", "", "Manual exclusion", src, status="skip")
+            continue
+        if row["master_track_id"]:
+            yield Action(
+                "compare",
+                "",
+                "Alternate encoding candidate. Compare with "
+                f"{row['encoding_master']} (minimum waveform correlation {row['acoustic_sim']:.4f})",
+                src,
+                status="review",
+            )
+        elif row["retained"]:
+            yield Action(
+                "compare",
+                "",
+                f"{row['relationship']}. Compare with {row['retained']}",
+                src,
+                status="review",
+            )
+        side = row["sidecar_rel_path"]
+        if side and row["status"] == "review":
+            count = conn.execute(
+                "SELECT count(*) FROM tracks WHERE sidecar_rel_path=? AND available", (side,)
+            ).fetchone()[0]
+            yield Action(
+                "sidecar",
+                "",
+                "Shared sidecar" if count > 1 else "Recording stays in place",
+                side,
+                status="skip",
+            )
+
+
+def clean(value):
+    return "".join("-" if c in "/\\" or ord(c) < 32 else c for c in value)
+
+
+def plan(conn, root):
+    yield from review(conn)
+    for i, album in enumerate(conn.execute("SELECT * FROM albums ORDER BY id"), 1):
+        slug = clean(album["slug"])
+        folder = Path("_Albums") / f"{i:03d}_{slug}"
+        lines = ["#EXTM3U", f"#PLAYLIST:{clean(album['title'])}"]
+        for t in conn.execute(
+            """SELECT t.*,c.release_title,a.position FROM album_tracks a
+            JOIN tracks t ON a.track_id=t.id JOIN classifications c ON c.track_id=t.id
+            WHERE album_id=? ORDER BY position""",
             (album["id"],),
-        ).fetchall()
-
-        m3u_lines = ["#EXTM3U", f"#PLAYLIST:{album['title']}"]
-        for tr in tracks:
-            src = root / tr["rel_path"]
-            title = (tr["release_title"] or tr["stem"]).replace("/", "-")
-            link_name = f"{tr['position']:02d} - {title}{tr['ext']}"
-            link_path = album_folder / link_name
-            dur = int(round(tr["duration_sec"] or 0))
-            m3u_lines.append(f"#EXTINF:{dur},{title}")
-            m3u_lines.append(link_name)
-
-            actions.append({"op": "symlink", "src": tr["rel_path"], "dst": str(link_path.relative_to(root))})
-            if not dry_run and src.exists():
-                _make_relative_symlink(src, link_path)
-
-        playlist_path = album_folder / f"{album['slug']}.m3u8"
-        actions.append({"op": "write", "dst": str(playlist_path.relative_to(root))})
-        if not dry_run:
-            album_folder.mkdir(parents=True, exist_ok=True)
-            playlist_path.write_text("\n".join(m3u_lines) + "\n", encoding="utf-8")
-
-    manifest_path = None
-    if not dry_run and actions:
-        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        settings.manifests_dir.mkdir(parents=True, exist_ok=True)
-        mpath = settings.manifests_dir / f"export_{ts}.json"
-        mpath.write_text(json.dumps({"created_at": ts, "actions": actions}, indent=2), encoding="utf-8")
-        conn.execute(
-            "INSERT INTO export_manifests (created_at, manifest_path, applied) VALUES (?, ?, 1)",
-            (ts, str(mpath)),
+        ):
+            title = clean(t["release_title"] or t["stem"])
+            short_title = title.encode()[:230].decode(errors="ignore")
+            name = f"{t['position']:02d} - {short_title}{t['ext']}"
+            lines.extend([f"#EXTINF:{round(t['duration_sec'] or 0)},{title}", name])
+            a = Action(
+                "symlink",
+                str(folder / name),
+                "Selected album track",
+                t["rel_path"],
+                os.path.relpath(root / t["rel_path"], root / folder),
+                t["digest"],
+                t["sidecar_digest"],
+            )
+            inspect_destination(conn, root, a)
+            yield a
+        a = Action(
+            "write", str(folder / f"{slug}.m3u8"), "Album playlist", content="\n".join(lines) + "\n"
         )
-        conn.commit()
-        manifest_path = str(mpath)
-
-    return {"dry_run": dry_run, "actions": len(actions), "manifest": manifest_path}
+        inspect_destination(conn, root, a)
+        yield a
 
 
-def run_undo(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
-    """Revert the most recent applied export manifest safely."""
-    row = conn.execute(
-        "SELECT * FROM export_manifests WHERE applied = 1 ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    if not row:
-        return {"reverted": 0, "message": "No applied export manifest found."}
+def require_current(conn, settings, *, recovering=False):
+    run = latest(conn)
+    if (
+        not run
+        or run["state"] != "complete"
+        or (not recovering and run["settings"]["preset"] != settings.preset)
+        or run["settings"]["version"] != analysis_version()
+        or run["settings"]["skip_dirs"] != list(settings.skip_dirs)
+    ):
+        raise Conflict("No current complete run for these settings. Run the pipeline first.")
+    check_snapshot(conn, settings)
+    return run["id"]
+
+
+def run_export(conn: sqlite3.Connection, settings: Settings, dry_run=True):
+    with guarded(conn, settings) as locked:
+        return export_locked(locked, settings, dry_run)
+
+
+def export_locked(conn, settings, dry_run=True):
+    key = verify(conn, settings)
+    run_id = require_current(conn, settings)
+    actions = list(plan(conn, settings.library_dir.resolve()))
+    todo = [a for a in actions if a.status == "create"]
+    result = {
+        "dry_run": dry_run,
+        "actions": len(todo),
+        "plan": [a.preview() for a in actions],
+        "conflicts": sum(a.status == "conflict" for a in actions),
+    }
+    if dry_run or result["conflicts"] or not any(a.op in ("symlink", "write") for a in actions):
+        return result | {"applied": 0}
+    eid = uuid4().hex
+    with conn:
+        conn.execute(
+            "INSERT INTO exports(id,identity,run_id,state) VALUES(?,?,?,'applying')",
+            (eid, key, run_id),
+        )
+        conn.executemany(
+            "INSERT INTO operations(export_id,seq,action,dst,state) VALUES(?,?,?,?,?)",
+            [
+                (
+                    eid,
+                    i,
+                    json.dumps(asdict(a)),
+                    a.dst,
+                    "planned" if a.status == "create" else a.status,
+                )
+                for i, a in enumerate(actions)
+            ],
+        )
+    return result | resume(conn, settings)
+
+
+def resume(conn, settings, undo=False):
+    key = verify(conn, settings)
+    job = pending(conn)
+    if not job and undo:
+        job = conn.execute(
+            "SELECT * FROM exports WHERE state='applied' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    if not job:
+        legacy = conn.execute("SELECT count(*) FROM export_manifests WHERE applied").fetchone()[0]
+        return {"reverted": 0, "legacy_manual_review": legacy}
+    if job["identity"] != key:
+        raise Conflict("Export belongs to another library")
+    eid = job["id"]
+    reverse = undo or job["state"] == "undoing"
+    if reverse:
+        with conn:
+            conn.execute("UPDATE exports SET state='undoing' WHERE id=?", (eid,))
 
     root = settings.library_dir.resolve()
-    data = json.loads(Path(row["manifest_path"]).read_text(encoding="utf-8"))
-    reverted = 0
+    rows = conn.execute(
+        "SELECT * FROM operations WHERE export_id=? ORDER BY seq", (eid,)
+    ).fetchall()
+    if rows and json.loads(rows[0]["action"])["op"] == "archive":
+        from sonocrate.pipeline.archive import resume_archive
 
-    for act in reversed(data.get("actions", [])):
-        op = act["op"]
-        dst = root / act["dst"]
-        if op in ("symlink", "write") and (dst.exists() or dst.is_symlink()):
-            dst.unlink()
-            reverted += 1
-        elif op == "move" and dst.exists():
-            src = root / act["src"]
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), str(src))
-            reverted += 1
+        return resume_archive(conn, settings, rows, reverse)
+    if reverse:
+        preflight_album_undo(root, rows)
+    elif require_current(conn, settings, recovering=True) != job["run_id"]:
+        raise Conflict("Run changed. Undo interrupted export.")
+    changed = 0
+    for row in reversed(rows) if reverse else rows:
+        a = Action(**json.loads(row["action"]))
+        if row["state"] in ("reversed", "review"):
+            continue
+        if row["state"] == "skip":
+            if not reverse and a.op in ("symlink", "write"):
+                a.status = "create"
+                inspect_destination(conn, root, a)
+                if a.status != "skip":
+                    raise Conflict(f"Earlier output changed: {a.dst}")
+            continue
+        if a.op not in ("symlink", "write"):
+            raise Conflict("Unsupported journal operation. Manual review required.")
+        if verify(conn, settings) != key:
+            raise Conflict("Library changed")
+        if not reverse and a.src and not matches(root / a.src, a.digest, a.metadata):
+            raise Conflict(f"Changed source {a.src}")
+        if reverse and row["state"] == "planned":
+            record(conn, row, "reversed", None)
+            continue
+        try:
+            with directory(root, a.dst, create=not reverse) as (fd, name):
+                changed += reconcile_file(conn, row, a, fd, name, reverse)
+        except FileNotFoundError:
+            if not reverse:
+                raise
+            record(conn, row, "reversed", None)
+    with conn:
+        conn.execute(
+            "UPDATE exports SET state=? WHERE id=?", ("reverted" if reverse else "applied", eid)
+        )
+    return {"export_id": eid, "reverted" if reverse else "applied": changed}
 
-    now = dt.datetime.now(dt.timezone.utc).isoformat()
-    conn.execute("UPDATE export_manifests SET applied = 0, reverted_at = ? WHERE id = ?", (now, row["id"]))
-    conn.commit()
-    return {"reverted": reverted, "manifest": row["manifest_path"]}
+
+def record(conn, row, state, token):
+    with conn:
+        conn.execute(
+            "UPDATE operations SET state=?,stamp=? WHERE export_id=? AND seq=?",
+            (state, token, row["export_id"], row["seq"]),
+        )
+
+
+def verified_entries(row, a, fd, name):
+    """Check published and staged entries without changing either one."""
+    temp = row["temp"] or f".sonocrate-{row['export_id']}-{row['seq']}"
+    if not temp.startswith(".sonocrate-") or "/" in temp:
+        raise Conflict("Invalid staging path")
+    token = row["stamp"]
+    current = stamp(fd, name)
+    staged = stamp(fd, temp)
+    if current and (current != token or not correct(fd, name, a)):
+        raise Conflict(f"Unverified destination {a.dst}")
+    if staged and token and (staged != token or not correct(fd, temp, a)):
+        raise Conflict(f"Inspect unverified temporary file {temp}")
+    return temp, current, staged
+
+
+def preflight_album_undo(root, rows):
+    """Reject modified outputs before removing the first file in an album set."""
+    for row in rows:
+        if row["state"] not in ("verified", "staged"):
+            continue
+        action = Action(**json.loads(row["action"]))
+        try:
+            with directory(root, action.dst) as (fd, name):
+                verified_entries(row, action, fd, name)
+        except FileNotFoundError:
+            continue
+
+
+def reconcile_file(conn, row, a, fd, name, reverse):
+    # Recheck at the point of mutation, even after a successful preflight.
+    token = row["stamp"]
+    temp, current, staged = verified_entries(row, a, fd, name)
+    if staged and not token:
+        # A crash before recording the inode leaves no proof of ownership.
+        # Preserve the orphan and select another journaled staging name.
+        temp = f".sonocrate-{uuid4().hex}"
+        with conn:
+            conn.execute(
+                "UPDATE operations SET temp=? WHERE export_id=? AND seq=?",
+                (temp, row["export_id"], row["seq"]),
+            )
+        staged = None
+    if reverse:
+        if (staged and stamp(fd, temp) != token) or (current and stamp(fd, name) != token):
+            raise Conflict(f"Destination changed: {a.dst}")
+        if current:
+            os.unlink(name, dir_fd=fd)
+        if staged:
+            os.unlink(temp, dir_fd=fd)
+        os.fsync(fd)
+        record(conn, row, "reversed", token)
+        return int(bool(current))
+    if not current:
+        if not staged:
+            if a.op == "symlink":
+                os.symlink(a.content, temp, dir_fd=fd)
+            else:
+                with os.fdopen(
+                    os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644, dir_fd=fd), "wb"
+                ) as f:
+                    f.write(a.content.encode())
+                    f.flush()
+                    os.fsync(f.fileno())
+            token = stamp(fd, temp)
+            os.fsync(fd)
+            record(conn, row, "staged", token)
+        os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+    if stamp(fd, name) != token or not correct(fd, name, a):
+        raise Conflict(f"Verification failed {a.dst}")
+    if stamp(fd, temp) == token:
+        os.unlink(temp, dir_fd=fd)
+    os.fsync(fd)
+    record(conn, row, "verified", token)
+    return int(not current)
+
+
+def run_undo(conn, settings):
+    with guarded(conn, settings, recovery=True) as locked:
+        return resume(locked, settings, undo=True)
