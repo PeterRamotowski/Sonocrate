@@ -10,7 +10,7 @@ from rich import print_json
 
 from sonocrate.catalog import Conflict, lock, pending, reader, run_status, writer
 from sonocrate.config import PresetName, Settings
-from sonocrate.models import ensure_models
+from sonocrate.models import ensure_models, ensure_whisper
 from sonocrate.pipeline.archive import archive
 from sonocrate.pipeline.exporter import export_locked, resume
 from sonocrate.pipeline.runner import run_autopilot
@@ -72,12 +72,20 @@ def scan(library: Library = None, data: Data = None, reconcile: bool = False):
 
 
 @app.command()
-def models(data: Data = None, force: bool = False):
-    """Download and verify the ONNX models."""
+def models(
+    data: Data = None, force: bool = False, whisper: bool = False, verify_only: bool = False
+):
+    """Prepare ONNX models and optional Whisper. --verify-only never downloads."""
     s = settings(None, data)
     s.data_dir.mkdir(parents=True, exist_ok=True)
     with lock(s.data_dir):
-        print_json(data={k: str(v[0]) for k, v in ensure_models(s.models_dir, force).items()})
+        offline = s.offline or verify_only
+        if offline and force:
+            raise Conflict("Cannot force downloads offline")
+        paths = {k: str(v[0]) for k, v in ensure_models(s.models_dir, force, offline).items()}
+        if whisper:
+            paths["whisper"] = str(ensure_whisper(s.models_dir, force, offline))
+        print_json(data=paths)
 
 
 @app.command("export")

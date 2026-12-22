@@ -60,7 +60,30 @@ MODELS: dict[str, ModelSpec] = {
 }
 
 
+WHISPER_REVISION = "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66"
+WHISPER_FILES = {
+    "config.json": "56a6d8110d311f19c8f0471e562832c7527f146b567275bfca59fcf7c184da9a",
+    "model.bin": "d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9",
+    "tokenizer.json": "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab",
+    "vocabulary.txt": "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913",
+}
+
+
+def ensure_whisper(models_dir, force=False, offline=False):
+    folder = models_dir / "whisper" / WHISPER_REVISION
+    for name in WHISPER_FILES:
+        path = folder / name
+        if not offline and (force or not path.exists()):
+            _download(
+                f"https://huggingface.co/Systran/faster-whisper-base/resolve/{WHISPER_REVISION}/{name}",
+                path,
+            )
+        validate(path, name)
+    return folder
+
+
 PINS = {
+    **WHISPER_FILES,
     "discogs-effnet-bsdynamic-1.json": "a2e85b2e7372d5f8e0f35bdd6aeae1139f101087d183d0b2fb60b0ea0f01a0ff",
     "discogs-effnet-bsdynamic-1.onnx": "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c",
     "mtg_jamendo_instrument-discogs-effnet-1.json": "7d02204c6451b5615e2968ec6364bbae3b915c886e608f05f00d3a38dc5177c4",
@@ -77,7 +100,7 @@ def analysis_version():
 
 
 def feature_version():
-    return "dsp-2:" + hashlib.sha256(json.dumps(PINS, sort_keys=True).encode()).hexdigest()
+    return "dsp-3:" + hashlib.sha256(json.dumps(PINS, sort_keys=True).encode()).hexdigest()
 
 
 def validate(path, name):
@@ -98,16 +121,18 @@ def _download(url: str, dest: Path) -> None:
     tmp.replace(dest)
 
 
-def ensure_models(models_dir: Path, force: bool = False) -> dict[str, tuple[Path, Path]]:
+def ensure_models(
+    models_dir: Path, force: bool = False, offline: bool = False
+) -> dict[str, tuple[Path, Path]]:
     """Ensure all required Essentia ONNX models and metadata JSONs exist locally."""
     models_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, tuple[Path, Path]] = {}
     for key, spec in MODELS.items():
         onnx_path = models_dir / spec.onnx_filename
         json_path = models_dir / spec.json_filename
-        if force or not onnx_path.exists():
+        if not offline and (force or not onnx_path.exists()):
             _download(spec.onnx_url, onnx_path)
-        if force or not json_path.exists():
+        if not offline and (force or not json_path.exists()):
             _download(spec.json_url, json_path)
         validate(onnx_path, onnx_path.name)
         validate(json_path, json_path.name)

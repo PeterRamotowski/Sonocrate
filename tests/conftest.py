@@ -28,8 +28,8 @@ def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
 
     monkeypatch.setattr(scan, "_ffprobe", probe)
     monkeypatch.setattr(pairing, "fingerprint", lambda *args: b"")
-    monkeypatch.setattr(analyze, "ensure_models", lambda directory: {})
-    monkeypatch.setattr(analyze, "_init_worker", lambda paths: None)
+    monkeypatch.setattr(analyze, "ensure_models", lambda directory, **kwargs: {})
+    monkeypatch.setattr(analyze, "_init_worker", lambda paths, device: None)
     monkeypatch.setattr(analyze, "_analyze_one", features)
     return Settings(
         _env_file=None,

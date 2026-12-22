@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import multiprocessing
 import os
+import re
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -80,6 +81,8 @@ def decode_audio_ffmpeg(
         str(start),
         "-i",
         str(path),
+        "-map",
+        "0:a:0",
         "-vn",
         "-ac",
         "1",
@@ -94,7 +97,7 @@ def decode_audio_ffmpeg(
     return np.frombuffer(proc.stdout, dtype=np.float32)
 
 
-def _init_worker(model_paths: dict[str, tuple[str, str]]) -> None:
+def _init_worker(model_paths: dict[str, tuple[str, str]], device="cpu") -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["NUMBA_CACHE_DIR"] = f"/tmp/numba_cache_{os.getpid()}"
@@ -103,7 +106,12 @@ def _init_worker(model_paths: dict[str, tuple[str, str]]) -> None:
     opts.inter_op_num_threads = 1
     for key in ("effnet", "voice", "mood", "instrument"):
         onnx_p, json_p = model_paths[key]
-        sess = ort.InferenceSession(onnx_p, sess_options=opts, providers=["CPUExecutionProvider"])
+        provider = "CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"
+        if provider not in ort.get_available_providers():
+            raise ValueError(f"{provider} is unavailable. Check the inference runtime.")
+        sess = ort.InferenceSession(onnx_p, sess_options=opts, providers=[provider])
+        if provider not in sess.get_providers():
+            raise ValueError(f"Failed to initialize {provider}")
         labels = json.loads(Path(json_p).read_text())["classes"]
         count = {"effnet": 400, "voice": 2, "mood": 56, "instrument": 40}[key]
         inputs = [("melspectrogram", [128, 96])] if key == "effnet" else [("embeddings", [1280])]
@@ -197,6 +205,34 @@ def compute_effnet_patches(y: np.ndarray, sr: int = 16000) -> np.ndarray:
     return np.stack([log_mel[s : s + patch_len, :] for s in starts], axis=0)
 
 
+def integrated_loudness(path, duration):
+    """EBU R128 over the full first audio stream, before mono resampling."""
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            path,
+            "-map",
+            "0:a:0",
+            "-af",
+            "ebur128=framelog=verbose",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=max(60, duration),
+        text=True,
+        errors="replace",
+    )
+    matches = re.findall(r"I:\s+(-?[\d.]+) LUFS", result.stderr)
+    return float(matches[-1]) if matches else None
+
+
 def _analyze_one(task: tuple[int, str, float]) -> dict[str, Any]:
     track_id, abs_path, duration = task
     try:
@@ -278,6 +314,7 @@ def _analyze_one(task: tuple[int, str, float]) -> dict[str, Any]:
             "bpm": round(bpm, 2),
             "key_name": key_name,
             "camelot": camelot,
+            "lufs": integrated_loudness(abs_path, duration),
             "rms_db": round(rms_db, 2),
             "peak_db": round(peak_db, 2),
             "clipping_ratio": round(clipping_ratio, 6),
@@ -298,11 +335,11 @@ def _analyze_one(task: tuple[int, str, float]) -> dict[str, Any]:
 
 
 def run_analyze(
-    conn: sqlite3.Connection, settings: Settings, limit: int | None = None
+    conn: sqlite3.Connection, settings: Settings, limit: int | None = None, *, progress=None
 ) -> dict[str, Any]:
     """Compare encodings and analyze each distinct audio input, including review candidates."""
     pair_stats = run_format_pairing(conn, settings)
-    version = feature_version()
+    version = feature_version() + ":" + settings.device
     conn.execute("DELETE FROM audio_features WHERE version IS NOT ?", (version,))
     pending = conn.execute("""SELECT id,rel_path,digest,duration_sec FROM tracks
         WHERE available AND probe_error IS NULL AND id NOT IN
@@ -341,11 +378,14 @@ def run_analyze(
                     )
                 )
         if tasks:
-            model_paths = ensure_models(settings.models_dir)
+            model_paths = ensure_models(settings.models_dir, offline=settings.offline)
             str_paths = {k: (str(v[0]), str(v[1])) for k, v in model_paths.items()}
             workers = max(1, min(settings.workers, len(tasks)))
+            initargs = (str_paths, settings.device)
+            if progress:
+                progress(0, len(tasks), None)
             if workers == 1:
-                _init_worker(str_paths)
+                _init_worker(*initargs)
                 results_iter = (_analyze_one(t) for t in tasks)
                 pool_ctx = None
             else:
@@ -353,12 +393,14 @@ def run_analyze(
                     max_workers=workers,
                     mp_context=multiprocessing.get_context("spawn"),
                     initializer=_init_worker,
-                    initargs=(str_paths,),
+                    initargs=initargs,
                 )
                 results_iter = pool_ctx.map(_analyze_one, tasks)
 
             try:
-                for res in results_iter:
+                for done, res in enumerate(results_iter, 1):
+                    if progress:
+                        progress(done, len(tasks), groups[keys[res["track_id"]]][0]["rel_path"])
                     key = keys[res.pop("track_id")]
                     if not res.get("error"):
                         analyzed += 1

@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/data")
     preset: PresetName = "ai-music"
     workers: int = 4
+    device: Literal["cpu", "cuda"] = "cpu"
+    offline: bool = False
     web_password: str = ""
 
     # Optional OpenAI-compatible LLM (Ollama, OpenRouter, Kilo, OpenAI, etc.)

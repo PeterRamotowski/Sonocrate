@@ -18,6 +18,7 @@ import numpy as np
 
 from sonocrate.adapters.base import has_real_sung_lyrics
 from sonocrate.config import Settings
+from sonocrate.models import WHISPER_REVISION, ensure_whisper
 from sonocrate.pipeline.cache import cache, lookup, save
 
 TECH_SUFFIX_RE = re.compile(
@@ -65,6 +66,8 @@ def _detect_language_whisper(audio_path: Path, model: Any) -> tuple[str | None, 
         "15",
         "-i",
         str(audio_path),
+        "-map",
+        "0:a:0",
         "-vn",
         "-ac",
         "1",
@@ -85,6 +88,8 @@ def _detect_language_whisper(audio_path: Path, model: Any) -> tuple[str | None, 
             "error",
             "-i",
             str(audio_path),
+            "-map",
+            "0:a:0",
             "-vn",
             "-ac",
             "1",
@@ -161,7 +166,7 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
         vocal_lang = None
         lyric_hook = None
         if vocal_status == "vocal":
-            key = f"whisper-base-int8-v1:{backend}:" + r["digest"]
+            key = f"whisper-{WHISPER_REVISION}-{settings.device}-v2:{backend}:" + r["digest"]
             with cache(settings) as db:
                 raw = lookup(db, key)
                 if raw:
@@ -175,10 +180,10 @@ def run_classify(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]
                             from faster_whisper import WhisperModel
 
                             whisper_model = WhisperModel(
-                                "base",
-                                device="cpu",
-                                compute_type="int8",
-                                download_root=str(settings.models_dir / "whisper"),
+                                str(ensure_whisper(settings.models_dir, offline=settings.offline)),
+                                device=settings.device,
+                                compute_type="float16" if settings.device == "cuda" else "int8",
+                                local_files_only=True,
                             )
                         vocal_lang, lyric_hook = _detect_language_whisper(
                             root / r["rel_path"], whisper_model

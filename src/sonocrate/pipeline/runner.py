@@ -34,6 +34,7 @@ def run_autopilot(settings: Settings, auto_export=True, dry_run=True, *, locked=
         effective = {
             "preset": settings.preset,
             "workers": settings.workers,
+            "device": settings.device,
             "thresholds": asdict(settings.thresholds),
             "skip_dirs": settings.skip_dirs,
             "version": analysis_version(),
@@ -63,7 +64,29 @@ def run_autopilot(settings: Settings, auto_export=True, dry_run=True, *, locked=
                     ("curate", run_curate),
                 ):
                     start = time.monotonic()
-                    result = func(work, settings)
+                    last = 0.0
+
+                    def progress(done, total, path):
+                        nonlocal last
+                        now = time.monotonic()
+                        if done == total or now - last >= 0.25:
+                            summary["progress"] = {
+                                "stage": "analyze",
+                                "done": done,
+                                "total": total,
+                                "path": path,
+                            }
+                            update(conn, rid, "running", summary)
+                            last = now
+
+                    summary["progress"] = {"stage": stage}
+                    update(conn, rid, "running", summary)
+                    result = (
+                        func(work, settings, progress=progress)
+                        if stage == "analyze"
+                        else func(work, settings)
+                    )
+                    summary.pop("progress", None)
                     summary[stage] = result | {"seconds": round(time.monotonic() - start, 3)}
                     update(conn, rid, "running", summary)
                     if result.get("errors") or result.get("pairing", {}).get("unavailable"):
