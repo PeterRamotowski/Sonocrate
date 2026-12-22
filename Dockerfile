@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     libsndfile1 \
     curl \
+    && ffmpeg -hide_banner -muxers | grep -qw chromaprint \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

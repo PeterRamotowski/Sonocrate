@@ -5,10 +5,10 @@ services:
       dockerfile: Dockerfile
     container_name: sonocrate
     shm_size: "1gb"
-    # Match host user so _Albums/, _Quarantine/, and _MP3_Archive/ are owned by you, not root
+    # Match the host user for album outputs
     user: "${PUID:-1000}:${PGID:-1000}"
     ports:
-      - "${SONOCRATE_PORT:-8080}:8080"
+      - "127.0.0.1:${SONOCRATE_PORT:-8080}:8080"
     volumes:
       - "${MUSIC_DIR:-../}:/music"
       - sonocrate_data:/data
@@ -17,13 +17,14 @@ services:
       - SONOCRATE_DATA_DIR=/data
       - SONOCRATE_PRESET=${SONOCRATE_PRESET:-ai-music}
       - SONOCRATE_WORKERS=${SONOCRATE_WORKERS:-4}
-      # Optional OpenAI-compatible LLM (works 100% offline if omitted)
+      - SONOCRATE_WEB_PASSWORD=${SONOCRATE_WEB_PASSWORD:-}
+      # Reserved settings for experimental integrations
       - SONOCRATE_LLM_BASE_URL=${SONOCRATE_LLM_BASE_URL:-}
       - SONOCRATE_LLM_API_KEY=${SONOCRATE_LLM_API_KEY:-}
       - SONOCRATE_LLM_MODEL=${SONOCRATE_LLM_MODEL:-}
     restart: unless-stopped
 
-  # Optional local LLM for 100% offline album naming & concepts:
+  # Optional standalone Ollama service
   #   docker compose --profile local-llm up -d
   ollama:
     image: ollama/ollama:latest
