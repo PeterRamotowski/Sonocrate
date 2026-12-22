@@ -136,5 +136,61 @@ def connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA_SQL)
+    conn.execute("PRAGMA foreign_keys=ON")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > 2:
+        conn.close()
+        raise RuntimeError("Newer catalog version. Upgrade Sonocrate.")
+    if version < 2:
+        try:
+            if version == 0:
+                conn.executescript(SCHEMA_SQL + MIGRATION_1)
+            conn.executescript(MIGRATION_2)
+        except Exception:
+            conn.close()
+            raise
     return conn
+
+
+MIGRATION_1 = """
+BEGIN IMMEDIATE;
+ALTER TABLE tracks ADD COLUMN scan_id TEXT;
+ALTER TABLE tracks ADD COLUMN available INTEGER DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN current_path TEXT;
+ALTER TABLE tracks ADD COLUMN mtime_ns INTEGER;
+ALTER TABLE tracks ADD COLUMN digest TEXT;
+ALTER TABLE tracks ADD COLUMN sidecar_digest TEXT;
+ALTER TABLE tracks ADD COLUMN probe_json TEXT;
+ALTER TABLE tracks ADD COLUMN probe_version TEXT;
+ALTER TABLE audio_features ADD COLUMN version TEXT;
+CREATE TABLE library (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY, started TEXT DEFAULT CURRENT_TIMESTAMP,
+    settings TEXT NOT NULL, state TEXT NOT NULL, stages TEXT DEFAULT '{}', error TEXT
+);
+CREATE TABLE exports (
+    id TEXT PRIMARY KEY, identity TEXT NOT NULL, run_id TEXT REFERENCES runs(id),
+    state TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE operations (
+    export_id TEXT REFERENCES exports(id), seq INTEGER, action TEXT NOT NULL,
+    dst TEXT NOT NULL, state TEXT NOT NULL, stamp TEXT, temp TEXT,
+    PRIMARY KEY(export_id,seq)
+);
+CREATE INDEX operation_destination ON operations(dst,state);
+CREATE TABLE decisions (track_id INTEGER PRIMARY KEY REFERENCES tracks(id),
+                        digest TEXT NOT NULL, choice TEXT NOT NULL);
+PRAGMA user_version=1;
+COMMIT;
+"""
+
+
+MIGRATION_2 = """
+BEGIN IMMEDIATE;
+ALTER TABLE similarity_clusters ADD COLUMN related_id INTEGER REFERENCES tracks(id);
+ALTER TABLE similarity_clusters ADD COLUMN similarity REAL;
+ALTER TABLE similarity_clusters ADD COLUMN relationship TEXT;
+UPDATE runs SET state='stale' WHERE state='complete' AND rowid=(SELECT max(rowid) FROM runs);
+PRAGMA user_version=2;
+COMMIT;
+"""

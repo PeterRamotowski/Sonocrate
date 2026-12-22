@@ -23,5 +23,14 @@ def extract_metadata(
     normalized_tags = {k.lower(): str(v) for k, v in ffprobe_tags.items() if v is not None}
     for adapter in ADAPTERS:
         if adapter.can_handle(audio_path, normalized_tags):
-            return adapter.extract(audio_path, library_root, normalized_tags)
+            meta = adapter.extract(audio_path, library_root, normalized_tags)
+            if isinstance(meta.tags, list):
+                meta.tags = ", ".join(map(str, meta.tags))
+            for field in ("source_id", "title", "artist", "model", "tags", "lyrics"):
+                value = getattr(meta, field)
+                if isinstance(value, (dict, list)):
+                    raise TypeError(f"Invalid {field}")
+                if value is not None:
+                    setattr(meta, field, str(value).strip() or None)
+            return meta
     return SourceMetadata()

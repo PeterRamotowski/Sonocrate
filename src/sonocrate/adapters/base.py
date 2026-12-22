@@ -51,3 +51,9 @@ class MetadataAdapter(ABC):
         self, audio_path: Path, library_root: Path, ffprobe_tags: dict[str, str]
     ) -> SourceMetadata:
         """Extract normalized SourceMetadata for the given audio file."""
+
+
+def parse_flag(value: Any) -> bool | None:
+    if value is None:
+        return None
+    return {"true": True, "false": False, "1": True, "0": False}[str(value).lower()]

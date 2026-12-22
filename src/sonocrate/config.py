@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/data")
     preset: PresetName = "ai-music"
     workers: int = 4
+    web_password: str = ""
 
     # Optional OpenAI-compatible LLM (Ollama, OpenRouter, Kilo, OpenAI, etc.)
     llm_base_url: str = ""

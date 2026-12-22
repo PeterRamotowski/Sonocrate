@@ -7,7 +7,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-from sonocrate.adapters.base import MetadataAdapter, SourceMetadata, has_real_sung_lyrics
+from sonocrate.adapters.base import (
+    MetadataAdapter,
+    SourceMetadata,
+    has_real_sung_lyrics,
+    parse_flag,
+)
 
 # Matches "Track (2).wav" -> looks for "Track.wav (2).txt" as well as "Track (2).wav.txt"
 NUM_AUDIO_RE = re.compile(r"^(?P<base>.+?)\s*\((?P<num>\d+)\)$")
@@ -18,7 +23,7 @@ class SunoAdapter(MetadataAdapter):
 
     name = "suno"
 
-    def _find_sidecar(self, audio_path: Path) -> Path | None:
+    def candidates(self, audio_path: Path) -> list[Path]:
         candidates = [
             audio_path.with_name(f"{audio_path.name}.txt"),
             audio_path.with_suffix(".suno.json"),
@@ -29,10 +34,18 @@ class SunoAdapter(MetadataAdapter):
             base, num = m.group("base"), m.group("num")
             candidates.insert(1, audio_path.with_name(f"{base}{audio_path.suffix} ({num}).txt"))
 
-        for cand in candidates:
-            if cand.is_file():
+        return candidates
+
+    def _find_sidecar(self, audio_path: Path) -> Path | None:
+        for cand in self.candidates(audio_path):
+            if not cand.is_symlink() and cand.is_file():
                 text = cand.read_text(encoding="utf-8", errors="ignore")[:2048]
-                if "suno" in text.lower() or "major_model_version" in text or "Raw API Response" in text:
+                if (
+                    cand.name.endswith(".suno.json")
+                    or "suno" in text.lower()
+                    or "major_model_version" in text
+                    or "Raw API Response" in text
+                ):
                     return cand
         return None
 
@@ -55,21 +68,9 @@ class SunoAdapter(MetadataAdapter):
             )
 
         text = sidecar.read_text(encoding="utf-8", errors="ignore")
-        payload: dict[str, Any] = {}
-
-        # Try parsing raw JSON directly or extracting JSON block from Suno .txt sidecar
-        if sidecar.suffix.lower() == ".json":
-            try:
-                payload = json.loads(text)
-            except json.JSONDecodeError:
-                payload = {}
-        else:
-            idx = text.find("{")
-            if idx != -1:
-                try:
-                    payload = json.loads(text[idx:])
-                except json.JSONDecodeError:
-                    payload = {}
+        payload: dict[str, Any] = json.loads(
+            text if sidecar.suffix == ".json" else text[text.index("{") :]
+        )
 
         meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
         lyrics = meta.get("prompt") or payload.get("prompt")
@@ -86,8 +87,8 @@ class SunoAdapter(MetadataAdapter):
             model=f"suno-{model_ver}" if model_ver else None,
             tags=meta.get("tags") or payload.get("tags"),
             lyrics=str(lyrics) if lyrics else None,
-            make_instrumental=bool(make_inst) if make_inst is not None else None,
-            is_remix=bool(payload.get("is_remix")) if "is_remix" in payload else None,
+            make_instrumental=parse_flag(make_inst) if make_inst is not None else None,
+            is_remix=parse_flag(payload.get("is_remix")) if "is_remix" in payload else None,
             sidecar_rel_path=str(sidecar.relative_to(library_root)),
             raw=payload,
         )

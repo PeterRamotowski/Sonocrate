@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
-from sonocrate.adapters.base import MetadataAdapter, SourceMetadata, has_real_sung_lyrics
+from sonocrate.adapters.base import (
+    MetadataAdapter,
+    SourceMetadata,
+    has_real_sung_lyrics,
+    parse_flag,
+)
 
 
 class UdioAdapter(MetadataAdapter):
@@ -14,17 +20,24 @@ class UdioAdapter(MetadataAdapter):
 
     name = "udio"
 
-    def _find_sidecar(self, audio_path: Path) -> Path | None:
+    def candidates(self, audio_path: Path) -> list[Path]:
         candidates = [
             audio_path.with_suffix(".udio.json"),
             audio_path.with_suffix(".json"),
             audio_path.with_name(f"{audio_path.name}.json"),
             audio_path.with_suffix(".txt"),
         ]
-        for cand in candidates:
-            if cand.is_file():
+        return candidates
+
+    def _find_sidecar(self, audio_path: Path) -> Path | None:
+        for cand in self.candidates(audio_path):
+            if not cand.is_symlink() and cand.is_file():
                 head = cand.read_text(encoding="utf-8", errors="ignore")[:2048].lower()
-                if "udio" in head or "song_path" in head or "generation_id" in head:
+                if (
+                    cand.name.endswith(".udio.json")
+                    or re.search(r"\budio\b", head)
+                    or '"generation_id"' in head
+                ):
                     return cand
         return None
 
@@ -32,7 +45,7 @@ class UdioAdapter(MetadataAdapter):
         if self._find_sidecar(audio_path) is not None:
             return True
         joined = " ".join(ffprobe_tags.values()).lower()
-        return "udio" in joined
+        return bool(re.search(r"\budio\b", joined))
 
     def extract(
         self, audio_path: Path, library_root: Path, ffprobe_tags: dict[str, str]
@@ -42,8 +55,8 @@ class UdioAdapter(MetadataAdapter):
         if sidecar and sidecar.suffix.lower() == ".json":
             try:
                 payload = json.loads(sidecar.read_text(encoding="utf-8", errors="ignore"))
-            except json.JSONDecodeError:
-                payload = {}
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed {sidecar.name}") from exc
 
         tags_raw = payload.get("tags") or payload.get("prompt") or ffprobe_tags.get("genre")
         if isinstance(tags_raw, list):
@@ -65,8 +78,8 @@ class UdioAdapter(MetadataAdapter):
             model=f"udio-{model}" if model else None,
             tags=tags_str,
             lyrics=str(lyrics) if lyrics else None,
-            make_instrumental=bool(instrumental) if instrumental is not None else None,
-            is_remix=bool(payload.get("is_remix")) if "is_remix" in payload else None,
+            make_instrumental=parse_flag(instrumental) if instrumental is not None else None,
+            is_remix=parse_flag(payload.get("is_remix")) if "is_remix" in payload else None,
             sidecar_rel_path=str(sidecar.relative_to(library_root)) if sidecar else None,
             raw=payload or {"ffprobe_tags": ffprobe_tags},
         )
