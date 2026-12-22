@@ -176,3 +176,21 @@ def publish_cmd(
     s = settings(library, data, preset)
     with writer(s) as conn:
         print_json(data=publish(conn, s, apply, tags))
+
+
+@app.command("backup")
+def backup_cmd(destination: Path, library: Library = None, data: Data = None):
+    """Back up the catalog and selected covers into a new directory."""
+    from sonocrate.backups import backup
+
+    print_json(data=backup(settings(library, data), destination))
+
+
+@app.command("restore")
+def restore_cmd(
+    source: Path, data: Annotated[Path, typer.Option("--data")], library: Library = None
+):
+    """Restore a trusted backup to a new data directory for the original library."""
+    from sonocrate.backups import restore
+
+    print_json(data=restore(settings(library, data), source))
