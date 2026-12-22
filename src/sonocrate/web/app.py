@@ -323,3 +323,53 @@ def suggestion(album_id: int):
     if not summary:
         raise Conflict("Run a preview before requesting a suggestion.")
     return suggest(s, json.dumps(summary))
+
+
+@app.get("/assets/{name}")
+def assets(name: Literal["library.css", "library.js", "player.js"]):
+    return FileResponse(Path(__file__).with_name(name))
+
+
+@app.get("/api/waveform/{track_id}")
+def waveform(track_id: int):
+    """Downsample to a bounded, seekable peak envelope for the review pane."""
+    import subprocess
+
+    import numpy as np
+
+    s = _settings()
+    with reader(s) as conn:
+        path, _ = recording(conn, s, track_id)
+        duration = conn.execute(
+            "SELECT duration_sec FROM tracks WHERE id=?", (track_id,)
+        ).fetchone()[0]
+    # Stream PCM in fixed blocks to bound memory even for very long files.
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-nostdin",
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-ac",
+        "1",
+        "-ar",
+        "8000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    peaks = np.zeros(256)
+    samples = max(1, int(duration * 8000))
+    pos = 0
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        while chunk := proc.stdout.read(65536):
+            pcm = np.frombuffer(chunk, dtype="<i2").astype(np.int32)
+            bins = np.minimum(255, np.arange(pos, pos + len(pcm)) * 256 // samples)
+            np.maximum.at(peaks, bins, abs(pcm))
+            pos += len(pcm)
+    if proc.returncode:
+        raise Conflict("Waveform unavailable")
+    return (1 + 60 * peaks / max(1, peaks.max())).astype(int).tolist()

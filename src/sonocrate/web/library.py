@@ -97,7 +97,18 @@ def album_list(conn):
         data = dict(r)
         _, data["issues"] = resolve(conn, r)
         data["filters"] = json.loads(data["filters"])
-        data["members"] = json.loads(data["members"])
+        data["members"] = [
+            dict(item)
+            for ref in json.loads(data["members"])
+            if (
+                item := conn.execute(
+                    """SELECT t.id,t.rel_path,t.digest,c.release_title
+                FROM tracks t LEFT JOIN classifications c ON c.track_id=t.id
+                WHERE t.id=? AND t.digest=? AND t.available""",
+                    (ref["id"], ref["digest"]),
+                ).fetchone()
+            )
+        ]
         saved[r["id"]] = data
     result = []
     for r in conn.execute("SELECT * FROM albums ORDER BY id"):

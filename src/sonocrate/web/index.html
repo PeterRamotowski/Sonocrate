@@ -1,120 +1,104 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sonocrate · Library review</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0 auto;padding:2rem 5%;max-width:76rem;color:#eeeee9;background:#171918;font:1rem/1.5 system-ui}
-header,section,.row,.actions{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
-header,section{justify-content:space-between}
-header{border-bottom:1px solid #444844;padding-bottom:1rem}
-h1,h2,p{margin:.5rem 0}h1{font-size:1.55rem;letter-spacing:-.04em}
-h2{font-size:1.15rem}small,summary,#counts{color:#bdc6be}
-button,select,input{font:inherit;border:1px solid #585e58;color:inherit;background:#262b28;padding:.55rem .85rem;border-radius:.45rem}
-button,select,summary{cursor:pointer}button:disabled{opacity:.55}
-button{color:#172118;background:#bef2a4;font-weight:600}
-section{margin-top:2rem}.row{border-top:1px solid #393d39;padding:1rem 0}
-.info{flex:1;min-width:min(16rem,100%);overflow-wrap:anywhere}
-audio{max-width:100%;width:15rem;height:2.5rem}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto;background:#202421;padding:1rem}
-#notice{color:#bef2a4}input{max-width:100%}strong,small{display:block}
-</style>
-<header><h1>Sonocrate</h1><div class="actions"><span id="preset"></span><button id="run">Analyze &amp; preview</button></div></header>
-<p id="counts"></p>
-<p id="notice" role="status"></p>
-<details><summary>Run details and export preview</summary><pre id="details"></pre></details>
-<main>
-<section><h2>Recording review</h2><input id="filter" type="search" aria-label="Filter tracks" placeholder="Find a recording"></section>
-<p>Keep or exclude a recording from albums, then run a preview to update the selection. Originals stay in place.</p>
-<div id="list"></div>
-</main>
-<script>
-const el = id => document.getElementById(id)
-let tracks = [], timer
-async function api(url, method='GET') {
-  const response = await fetch(url,{method})
-  const body = await response.json()
-  if (!response.ok) throw Error(body.detail)
-  return body
-}
-function report(error) {el('notice').textContent=error.message}
-function node(tag,parent,text='') {
-  const child=document.createElement(tag)
-  child.textContent=text
-  parent.append(child)
-  return child
-}
-function player(parent,id,label) {
-  const box=node('div',parent)
-  node('small',box,label)
-  const audio=node('audio',box)
-  audio.controls=true
-  audio.preload='none'
-  audio.src='/api/audio/'+id
-  audio.setAttribute('aria-label',label)
-}
-function render() {
-  const list=el('list')
-  list.replaceChildren()
-  const byId=new Map(tracks.map(t=>[t.id,t]))
-  for(const t of tracks) {
-    if(!t.rel_path.toLowerCase().includes(el('filter').value.toLowerCase())) continue
-    const row=node('article',list)
-    row.className='row'
-    const info=node('div',row)
-    info.className='info'
-    node('strong',info,t.rel_path)
-    node('small',info,t.available ? t.album || (t.status==='rejected'?'Excluded':'Awaiting review') : t.current_path ? 'Archived · '+t.current_path : 'Missing')
-    if(!t.available) continue
-    if(t.review_reason) node('small',info,t.review_reason)
-    if(t.master_track_id) node('small',info,'Encoding candidate · '+(100*t.acoustic_sim).toFixed(2)+'% waveform correlation')
-    else if(t.relationship) node('small',info,t.relationship)
-    player(row,t.id,'Recording')
-    for(const id of new Set([t.master_track_id,t.related_id])) {
-      const match=byId.get(id)
-      if(match?.available && id!==t.id) player(row,id,'Compare · '+match.rel_path)
-    }
-    const select=node('select',row)
-    select.setAttribute('aria-label','Album selection for '+t.rel_path)
-    for(const [key,label] of [['auto','Automatic'],['winner','Keep'],['rejected','Exclude']])
-      node('option',select,label).value=key
-    select.value=t.choice||'auto'
-    select.onchange=async()=>{
-      select.disabled=true
-      try {
-        const result=await api('/api/tracks/'+t.id+'?version='+t.digest+'&choice='+select.value,'POST')
-        t.choice=result.choice
-        el('notice').textContent='Selection saved. Run a preview to update albums.'
-        el('details').textContent='Previous preview is stale.'
-      } catch(error) {select.value=t.choice||'auto';report(error)}
-      finally {select.disabled=false}
-    }
-  }
-  if(!list.children.length) list.textContent=tracks.length?'No matching tracks.':'Run a preview to populate the library.'
-}
-async function refresh(){
-  clearTimeout(timer)
-  const s=await api('/api/status')
-  const busy=s.run?.state==='running'
-  el('preset').textContent=s.preset
-  el('counts').textContent=s.counts.tracks+' recordings · '+s.counts.analyzed+' analyzed · '+s.counts.albums+' albums'
-  el('notice').textContent=s.recovery_required?'Use recover or undo in the CLI.':s.run?.error||s.run?.state||'Ready for preview'
-  el('details').textContent=JSON.stringify(s,null,2)
-  el('run').disabled=busy || s.recovery_required
-  if(busy) timer=setTimeout(()=>refresh().catch(report),2000)
-  else { tracks=await api('/api/tracks'); render() }
-}
-el('filter').oninput=render
-el('run').onclick=async()=>{
-  el('run').disabled=true
-  try {
-    await api('/api/run','POST')
-    el('notice').textContent='Starting preview…'
-    clearTimeout(timer)
-    timer=setTimeout(()=>refresh().catch(report),1000)
-  } catch(error) {report(error);el('run').disabled=false}
-}
-refresh().catch(report)
-</script>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sonocrate · Library review</title>
+    <link rel="stylesheet" href="/assets/library.css" />
+    <script type="module" src="/assets/library.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg aria-hidden="true" viewBox="0 0 36 36">
+          <path d="M3 16v5m6-11v16m6-21v26m6-20v14m6-18v22m6-14v6" /></svg
+        >Sonocrate
+      </div>
+      <span id="counts"></span>
+      <div class="group">
+        <span id="preset"></span
+        ><button id="run" class="primary">Analyze &amp; preview</button>
+      </div>
+    </header>
+    <nav aria-label="Catalog">
+      <button data-view="library">Library</button
+      ><button data-view="review">Compare</button
+      ><button data-view="families">Song families</button
+      ><button data-view="gems">Hidden gems</button
+      ><button data-view="albums">Albums</button
+      ><button data-view="history">History</button>
+    </nav>
+    <div class="status">
+      <span id="notice" role="status"></span
+      ><button id="details">Run details &amp; export plan</button>
+    </div>
+    <main>
+      <div class="heading">
+        <h1 id="heading">Recordings</h1>
+        <div id="actions" class="group"></div>
+      </div>
+      <form id="filters">
+        <input
+          name="q"
+          type="search"
+          aria-label="Find a recording"
+          placeholder="Find a title, artist or path"
+        />
+        <select id="sort" aria-label="Sort tracks">
+          <option value="title">Title</option>
+          <option value="quality">Best quality</option>
+          <option value="originality">Originality</option>
+          <option value="family">Family</option>
+          <option value="gems">Gem score</option>
+          <option value="tempo">Tempo</option>
+          <option value="energy">Energy</option>
+          <option value="path">Path</option>
+        </select>
+        <button
+          type="button"
+          id="more"
+          aria-expanded="false"
+          aria-controls="extra"
+        >
+          Filters
+        </button>
+        <div id="extra" hidden>
+          <input name="genre" placeholder="Genre" aria-label="Genre" /><input
+            name="instrument"
+            placeholder="Instrument"
+            aria-label="Instrument"
+          />
+          <input name="mood" placeholder="Mood" aria-label="Mood" /><input
+            name="language"
+            placeholder="Language code"
+            aria-label="Language code"
+          />
+          <select name="voice" aria-label="Voice">
+            <option value="">All voices</option>
+            <option value="vocal">Vocal</option>
+            <option value="instrumental">Instrumental</option>
+            <option value="backing_chops">Backing vocals</option>
+          </select>
+          <button type="reset">Reset</button
+          ><button type="button" id="smart">Save smart playlist</button>
+        </div>
+      </form>
+      <div id="bulk" class="group" hidden></div>
+      <div class="workspace">
+        <div id="results">
+          <div id="list"></div>
+          <div class="group" id="pages"></div>
+        </div>
+        <aside id="inspector" hidden aria-label="Listen and compare"></aside>
+      </div>
+    </main>
+    <dialog id="modal" aria-labelledby="modalTitle">
+      <div class="heading">
+        <h1 id="modalTitle"></h1>
+        <button id="close" type="button">Close</button>
+      </div>
+      <div id="content"></div>
+      <p role="alert" id="issue"></p>
+    </dialog>
+  </body>
 </html>
