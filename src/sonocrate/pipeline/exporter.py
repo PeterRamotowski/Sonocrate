@@ -240,6 +240,10 @@ def resume(conn, settings, undo=False):
     rows = conn.execute(
         "SELECT * FROM operations WHERE export_id=? ORDER BY seq", (eid,)
     ).fetchall()
+    if rows and json.loads(rows[0]["action"])["op"] == "publish":
+        from sonocrate.pipeline.publish import resume_publish
+
+        return resume_publish(conn, settings, rows[0], reverse)
     if rows and json.loads(rows[0]["action"])["op"] == "archive":
         from sonocrate.pipeline.archive import resume_archive
 

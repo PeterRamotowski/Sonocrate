@@ -160,3 +160,19 @@ def serve(host: str = "127.0.0.1", port: int = 8080):
     if host != "localhost" and not Settings().web_password and not ip_address(host).is_loopback:
         raise Conflict("Set SONOCRATE_WEB_PASSWORD for a non-loopback listener")
     uvicorn.run("sonocrate.web.app:app", host=host, port=port, proxy_headers=False)
+
+
+@app.command("publish")
+def publish_cmd(
+    library: Library = None,
+    data: Data = None,
+    preset: PresetName | None = None,
+    apply: bool = False,
+    tags: bool = False,
+):
+    """Preview a portable release. --apply switches _Releases/current to a new copy."""
+    from sonocrate.pipeline.publish import publish
+
+    s = settings(library, data, preset)
+    with writer(s) as conn:
+        print_json(data=publish(conn, s, apply, tags))

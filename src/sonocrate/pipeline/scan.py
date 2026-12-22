@@ -61,7 +61,7 @@ def sidecars(path: Path) -> str:
 
 def inventory(settings):
     root = settings.library_dir.resolve(strict=True)
-    skip = set(settings.skip_dirs) | {"_Albums", "_Quarantine", "_MP3_Archive"}
+    skip = set(settings.skip_dirs) | {"_Albums", "_Quarantine", "_MP3_Archive", "_Releases"}
 
     def fail(error):
         raise error
